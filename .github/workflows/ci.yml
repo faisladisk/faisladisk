@@ -61,7 +61,7 @@ jobs:
           for f in sorted(glob.glob("packaging/*.yaml")):
               list(yaml.safe_load_all(open(f))); print("ok", f)
           PY
-          - name: Python reference tests (if present)
+      - name: Python reference tests (if present)
         run: |
           if ls tests/test_*.py >/dev/null 2>&1; then
             python -m pip install --quiet pytest
