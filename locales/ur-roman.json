@@ -163,5 +163,15 @@
   "time.years_ago": "{n} saal pehle",
   "misc.and_more": "… aur {count} mazeed (zyada dekhne ke liye --top {suggested} istemal karein)",
   "misc.total": "Kul",
-  "misc.exit_incomplete_note": "Exit code 1: scan adhoora raha (kuch cheezein chhor di gayin)."
+  "misc.exit_incomplete_note": "Exit code 1: scan adhoora raha (kuch cheezein chhor di gayin).",
+  "doctor.os": "OS: {os} ({arch})",
+  "doctor.version": "FaislaDisk: {version} (Blood {blood} pinned, BLOOD_CPU=x86-64 build)",
+  "doctor.cores": "Logical CPU: {count}",
+  "doctor.unknown": "na-maloom",
+  "doctor.admin_unknown": "Admin ikhtiyar: na-maloom — Aam scan farz kiya ja raha hai (Tez scan ko admin chahiye)",
+  "doctor.drive_unknown": "Drive ki qisam/khali jagah: na-maloom",
+  "bench.runs_line": "Martaba (ms): {runs} · kam se kam {min} · zyada se zyada {max}",
+  "bench.unstable": "Khabardar: martabon ke darmiyan kul jama badal gaya — benchmark ke dauraan folder tabdeel hua.",
+  "error.runs_value": "Ghalat --runs qeemat '{value}' (1-21 honi chahiye).",
+  "scan.allocated": "Disk par asal jagah: {size} ({bytes} bytes, {source})"
 }

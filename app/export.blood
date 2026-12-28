@@ -39,6 +39,8 @@ pub struct ExportSummary {
     hardlink_duplicates: u64,
     reparse_leaves: u64,
     cloud_placeholders: u64,
+    allocated_source: str,
+    unique_allocated_bytes: u64,
     view: str,
 }
 
@@ -130,7 +132,9 @@ pub fn json_document(sum: ExportSummary, rows: Vec<ExportRow>) -> str fails { st
     out.push("    \"excluded_bytes\": ${sum.excluded_bytes},\n")
     out.push("    \"hardlink_duplicates\": ${sum.hardlink_duplicates},\n")
     out.push("    \"reparse_leaves\": ${sum.reparse_leaves},\n")
-    out.push("    \"cloud_placeholders\": ${sum.cloud_placeholders}\n")
+    out.push("    \"cloud_placeholders\": ${sum.cloud_placeholders},\n")
+    out.push("    \"allocated_source\": ${json_str(sum.allocated_source)?},\n")
+    out.push("    \"unique_allocated_bytes\": ${sum.unique_allocated_bytes}\n")
     out.push("  },\n")
     out.push("  \"view\": ${json_str(sum.view)?},\n")
     out.push("  \"rows\": [")
@@ -265,6 +269,8 @@ pub fn export_demo_summary() -> ExportSummary {
         hardlink_duplicates: 1180,
         reparse_leaves: 342,
         cloud_placeholders: 57,
+        allocated_source: "dir-enum-extd",
+        unique_allocated_bytes: 44979724288,
         view: "largest",
     }
 }
@@ -390,6 +396,8 @@ test "json document schema and totals" {
     assert doc.contains("\"root\": \"C:\\\\\"")
     assert doc.contains("\"percent_of_used\": 18.1")
     assert doc.contains("\"safe\": { \"files\": 1, \"allocated_bytes\": 1048576 }")
+    assert doc.contains("\"allocated_source\": \"dir-enum-extd\"")
+    assert doc.contains("\"unique_allocated_bytes\": 44979724288")
     assert doc.contains("اردو نوٹس, \\\"final\\\".txt")
 }
 

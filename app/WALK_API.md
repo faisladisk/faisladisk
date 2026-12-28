@@ -109,3 +109,23 @@ if !s.ok { /* exit 2, cannot access path */ }
   manifest (Sprint 3 QA 26 PASS / 0 FAIL).
 - Limitation: one huge frontier dir can delay a progress update past
   the 500 ms interval; no shared counter across workers in Blood 0.0.25.
+
+## Sprint 4 integration update
+- Allocated dimension added (docs/ALLOCATED_WIRING.md): `WalkEntry.allocated/
+  reparse_tag/age_days`, `WalkDirTotal.allocated`, summary
+  `apparent_allocated/unique_allocated/dir_allocated/reparse_leaves/
+  cloud_placeholders/allocated_source`. On the Fs walk (Linux + Windows
+  fallback) allocated stays 0 with `allocated_source="unknown"` — never
+  fabricated. Human allocated line prints only when source is known.
+- Types folded in (docs/TYPES_FOLD.md): `walk_scan_prog(root, top_n,
+  collect_types, mut prog)`; `summary.types` sorted bytes-desc/ext-asc,
+  apparent logical bytes, 8192-ext cap with `(other)` bucket. Parity exact
+  on default tree (979 files / 4,686,540,585 apparent bytes), deterministic
+  across 5 runs. Deltas D1-D3 as documented.
+- FFI enumeration NOT in app yet — exact blocker: adding the kernel32
+  `ffi:` block + extern service to the app package breaks the Linux build
+  at native link (`undefined symbol: GetTickCount64`, reproduced Sprint 4
+  with spikes/ffi-enum). Blood 0.0.25 package.blood has no target-conditional
+  FFI found. Spike stays in spikes/ffi-enum (parser 10/10); app wiring needs
+  a Windows-only build path (separate package/binary or upstream conditional)
+  proven in CI before merge.

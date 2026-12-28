@@ -1,0 +1,24 @@
+// FaislaDisk FFI directory-enumeration spike — DRAFT, UNCOMPILED-ON-WINDOWS.
+// Sprint 4 Lane 1. Design: docs/FFI_ALLOCATED.md Option B.
+// GetFileInformationByHandleEx(FileIdExtdDirectoryInfo=0x13) per directory:
+// allocated + logical + attrs + reparse tag + 128-bit FileId for every child
+// in one syscall per 64 KiB buffer, zero per-file opens.
+// Symbol list is the audit surface: read-only enumeration only — no
+// write/delete/lock symbol exists in this package.
+Package {
+    name: "ffi-enum"
+    version: "0.1.0"
+    entry: "ffienum.main"
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW",
+            "CloseHandle",
+            "GetLastError",
+            "GetTickCount64",
+            "GetFileInformationByHandleEx",
+        ]
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

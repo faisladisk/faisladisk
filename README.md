@@ -8,13 +8,18 @@ written in [Blood](https://blood-lang.org/) (Anomaly's early pre-alpha systems
 language) and engineered to be **fast on low-spec PCs**, with honest, published
 benchmarks.
 
-> **Status: pre-alpha, Sprint 3 (speed + progress).** The Windows exe is
-> proven: GitHub Actions builds it (`windows-2022`, Blood 0.0.25 pinned,
-> `BLOOD_CPU=x86-64`) and it runs on a Pentium N4200 with no AVX2 crash.
-> First real scan on that PC: `D:\Downloads`, 37,907 items, 9.8 GiB,
-> 38.2 s single-threaded walk, verdicts in Roman Urdu. No public download
-> yet — CI artifacts only, and no speed claims until the parity gate
-> vs WizTree/WinDirStat passes. Anything may change without notice —
+> **Status: pre-alpha, Sprint 4 (Windows FFI enumeration + allocated size).**
+> The Windows exe is proven: GitHub Actions builds it (`windows-2022`,
+> Blood 0.0.25 pinned, `BLOOD_CPU=x86-64`) and it runs on a Pentium N4200
+> with no AVX2 crash. Sprint 3 shipped the parallel walk + progress:
+> `D:\Downloads` rescanned in **21.470 s for 33,222 items** (7.0 GiB),
+> vs the first scan's 38.182 s / 37,907 items (9.8 GiB) single-threaded —
+> ~1.56× faster per item, but the tree changed and cache was warm, so
+> that is a receipt with caveats, not a benchmark claim. Allocated size
+> is not reported yet (logical only, labelled); Sprint 4 wires Win32 FFI
+> directory enumeration to fix that and cut per-file syscalls. No public
+> download yet — CI artifacts only, and no speed claims until the parity
+> gate vs WizTree/WinDirStat passes. Anything may change without notice —
 > Blood itself has no backward compatibility before 1.0, and neither do we yet.
 
 ## Why another disk analyser?
@@ -70,7 +75,7 @@ stdout stays pipe-clean; `NO_COLOR` respected.
 | Phase | Scope | Gate |
 |---|---|---|
 | 0 — Spikes ✅ | Pinned Blood toolchain, Windows CI build (`BLOOD_CPU=x86-64`, no AVX2), walking skeleton — all proven; first N4200 scan done | Blood feasible or pivot decision |
-| **1 — CLI walk scanner** (current, Sprint 3) | Parallel folder walk + progress, allocated vs logical, hardlink dedup, reparse skip, top/largest/types, CSV/JSON. Read-only | Totals within 0.1% of WinDirStat/WizTree non-admin |
+| **1 — CLI walk scanner** (current, Sprint 4) | Parallel folder walk + progress ✅ (21.470 s / 33,222 items on N4200, caveats above); Win32 FFI enumeration for allocated vs logical + reparse tags in progress; hardlink dedup, top/largest/types, CSV/JSON. Read-only | Totals within 0.1% of WinDirStat/WizTree non-admin |
 | 2 — MFT engine | Admin `$MFT` fast scan + automatic fallback, benchmark harness | Parity within 0.1%; within 2× WizTree on N4200, published incl. losses |
 | 3 — USN cache | Incremental rescan via USN Journal, instant reopen | Stale cache detected/rebuilt, never silently wrong |
 | 4 — GUI | Tree + treemap + inspector, verdicts, EN/Roman Urdu, dark/light | GUI = CLI results; usable at 1366×768 on Intel HD |

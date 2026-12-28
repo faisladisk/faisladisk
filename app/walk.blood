@@ -22,12 +22,22 @@ namespace faisladisk
 pub struct WalkEntry {
     pub path: str
     pub size: u64
+    pub allocated: u64 = 0
+    pub reparse_tag: u32 = 0
+    pub age_days: i64 = -1
+}
+
+pub struct WalkTypeTotal {
+    pub ext: str
+    pub files: u64
+    pub bytes: u64
 }
 
 pub struct WalkDirTotal {
     pub path: str
     pub size: u64
     pub files: u64
+    pub allocated: u64 = 0
 }
 
 pub struct WalkSummary {
@@ -46,6 +56,13 @@ pub struct WalkSummary {
     pub elapsed_ms: u64
     pub largest: Vec<WalkEntry>
     pub top_folders: Vec<WalkDirTotal>
+    pub apparent_allocated: u64 = 0
+    pub unique_allocated: u64 = 0
+    pub dir_allocated: u64 = 0
+    pub reparse_leaves: u64 = 0
+    pub cloud_placeholders: u64 = 0
+    pub allocated_source: str = "unknown"
+    pub types: Vec<WalkTypeTotal> = []
 }
 
 // Internal scan state; not part of the public API.
@@ -65,6 +82,15 @@ struct WalkState {
     largest: Vec<WalkEntry> = []
     dir_totals: Vec<WalkDirTotal> = []
     expanded: Vec<WalkExpanded> = []
+    apparent_allocated: u64 = 0
+    unique_allocated: u64 = 0
+    dir_allocated: u64 = 0
+    reparse_leaves: u64 = 0
+    cloud_placeholders: u64 = 0
+    allocated_source: str = "unknown"
+    collect_types: bool = false
+    types: Vec<WalkTypeTotal> = []
+    type_index: std.Map<str, u64> = std.Map.new<str, u64>()
 }
 
 // First occurrence of a multi-link file in one partial; merge uses these
@@ -72,6 +98,7 @@ struct WalkState {
 struct WalkMulti {
     key: str
     size: u64
+    allocated: u64 = 0
 }
 
 // A directory expanded on the main thread during frontier building.
@@ -82,6 +109,7 @@ struct WalkExpanded {
     is_root: bool
     direct_bytes: u64
     direct_files: u64
+    direct_allocated: u64 = 0
     children: Vec<str>
 }
 
@@ -89,6 +117,50 @@ struct WalkExpanded {
 struct WalkBucket {
     top_n: u64
     dirs: Vec<str>
+    collect_types: bool = false
+}
+
+
+pub fn walk_ext_of_name(name: str) -> str {
+    let i = name.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let c = name[i..i + 1]
+        if c == "." {
+            if i == 0 { return "(none)" }
+            let ext = name[i + 1..name.len()]
+            if ext.len() == 0 || ext.len() > 16 { return "(none)" }
+            return ext.clone()
+        }
+        if c == "/" || c == "\\" { break }
+    }
+    "(none)"
+}
+
+fn walk_type_order(a: WalkTypeTotal, b: WalkTypeTotal) -> std.Ordering {
+    let by_bytes = b.bytes.cmp(a.bytes)
+    match by_bytes {
+        .Equal => a.ext.cmp(b.ext),
+        _ => by_bytes,
+    }
+}
+
+fn walk_type_add_n(mut w: WalkState, ext: str, files: u64, bytes: u64) {
+    match w.type_index.get_cloned(ext.clone()) {
+        .Some(i) => {
+            w.types[i].files = w.types[i].files + files
+            w.types[i].bytes = w.types[i].bytes + bytes
+        }
+        .None => {
+            if w.types.len() >= 8192 && ext != "(other)" {
+                walk_type_add_n(mut w, "(other)", files, bytes)
+            } else {
+                w.type_index.insert(ext.clone(), w.types.len())
+                w.types.push(WalkTypeTotal { ext: ext.clone(), files, bytes })
+            }
+        }
+    }
 }
 
 fn walk_effective_top(top_n: u64) -> u64 {
@@ -100,12 +172,12 @@ fn walk_effective_top(top_n: u64) -> u64 {
 }
 
 // Bounded top-N: never retain every file (memory budget, ARCHITECTURE §5).
-fn walk_consider_largest(mut w: WalkState, move path: str, size: u64) {
+fn walk_consider_largest(mut w: WalkState, move path: str, size: u64, allocated: u64) {
     if w.top_n == 0 {
         return
     }
     if w.largest.len() < w.top_n {
-        w.largest.push(WalkEntry { path, size })
+        w.largest.push(WalkEntry { path, size, allocated })
         return
     }
     let min_i: u64 = 0
@@ -117,7 +189,7 @@ fn walk_consider_largest(mut w: WalkState, move path: str, size: u64) {
         i = i + 1
     }
     if size > w.largest[min_i].size {
-        w.largest[min_i] = WalkEntry { path, size }
+        w.largest[min_i] = WalkEntry { path, size, allocated }
     }
 }
 
@@ -157,7 +229,10 @@ fn walk_account_file(mut w: WalkState, path: str, st: std.sys.Stat) {
     } else {
         w.hardlink_aliases = w.hardlink_aliases + 1
     }
-    walk_consider_largest(mut w, move path.clone(), st.len)
+    if w.collect_types {
+        walk_type_add_n(mut w, walk_ext_of_name(path.clone()), 1, st.len)
+    }
+    walk_consider_largest(mut w, move path.clone(), st.len, 0)
 }
 
 fn walk_join_path(dir: str, name: str) -> str {
@@ -206,6 +281,7 @@ fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) n
                     }
                     .Symlink => {
                         w.symlinks = w.symlinks + 1
+                        w.reparse_leaves = w.reparse_leaves + 1
                     }
                     .Other => {
                         w.others = w.others + 1
@@ -220,6 +296,7 @@ fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) n
             }
             .Symlink => {
                 w.symlinks = w.symlinks + 1
+                        w.reparse_leaves = w.reparse_leaves + 1
             }
             .Other => {
                 w.others = w.others + 1
@@ -271,6 +348,7 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs 
                     }
                     .Symlink => {
                         w.symlinks = w.symlinks + 1
+                        w.reparse_leaves = w.reparse_leaves + 1
                     }
                     .Other => {
                         w.others = w.others + 1
@@ -283,6 +361,7 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs 
             }
             .Symlink => {
                 w.symlinks = w.symlinks + 1
+                        w.reparse_leaves = w.reparse_leaves + 1
             }
             .Other => {
                 w.others = w.others + 1
@@ -298,7 +377,7 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs 
 
 // One worker: scan its bucket of frontier dirs into a fresh WalkState.
 fn walk_scan_bucket(bucket: WalkBucket) -> WalkState needs { std.sys.Fs } {
-    let w = WalkState { top_n: bucket.top_n }
+    let w = WalkState { top_n: bucket.top_n, collect_types: bucket.collect_types }
     for d in bucket.dirs {
         let _ = walk_scan_dir(mut w, move d.clone(), false)
     }
@@ -318,17 +397,26 @@ fn walk_merge_into(mut total: WalkState, move part: WalkState, mut global_multi:
     total.hardlink_aliases = total.hardlink_aliases + part.hardlink_aliases
     total.apparent_bytes = total.apparent_bytes + part.apparent_bytes
     total.unique_bytes = total.unique_bytes + part.unique_bytes
+    total.apparent_allocated = total.apparent_allocated + part.apparent_allocated
+    total.unique_allocated = total.unique_allocated + part.unique_allocated
+    total.dir_allocated = total.dir_allocated + part.dir_allocated
+    total.reparse_leaves = total.reparse_leaves + part.reparse_leaves
+    total.cloud_placeholders = total.cloud_placeholders + part.cloud_placeholders
+    for ty in part.types {
+        walk_type_add_n(mut total, ty.ext.clone(), ty.files, ty.bytes)
+    }
     for m in part.multi {
         if !global_multi.insert(m.key.clone()) {
             total.unique_bytes = total.unique_bytes - m.size
+            total.unique_allocated = total.unique_allocated - m.allocated
             total.hardlink_aliases = total.hardlink_aliases + 1
         }
     }
     for f in part.largest {
-        walk_consider_largest(mut total, move f.path.clone(), f.size)
+        walk_consider_largest(mut total, move f.path.clone(), f.size, f.allocated)
     }
     for d in part.dir_totals {
-        total.dir_totals.push(WalkDirTotal { path: d.path.clone(), size: d.size, files: d.files })
+        total.dir_totals.push(WalkDirTotal { path: d.path.clone(), size: d.size, files: d.files, allocated: d.allocated })
     }
 }
 
@@ -377,6 +465,8 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
         }
         top_folders.push(d.clone())
     }
+    let types = w.types
+    types.sort_by { (a: WalkTypeTotal, b: WalkTypeTotal) -> std.Ordering => walk_type_order(a, b) }
     WalkSummary {
         root,
         ok,
@@ -393,6 +483,13 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
         elapsed_ms,
         largest,
         top_folders,
+        apparent_allocated: w.apparent_allocated,
+        unique_allocated: w.unique_allocated,
+        dir_allocated: w.dir_allocated,
+        reparse_leaves: w.reparse_leaves,
+        cloud_placeholders: w.cloud_placeholders,
+        allocated_source: w.allocated_source.clone(),
+        types,
     }
 }
 
@@ -400,7 +497,7 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
 // ok=false only if the root itself cannot be stat'ed. See WALK_API.md.
 pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let prog = Progress {}
-    walk_scan_prog(root, top_n, mut prog)
+    walk_scan_prog(root, top_n, false, mut prog)
 }
 
 // Progress variant: frontier dirs are scanned in chunked par_map rounds
@@ -408,9 +505,9 @@ pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.s
 // thread between rounds with merged totals. Limitation: one huge
 // frontier dir can delay an update past the interval (no shared
 // counter across workers in Blood 0.0.25 — see PROGRESS_API.md).
-pub fn walk_scan_prog(root: str, top_n: u64, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let timer = std.time.Timer.start()
-    let w = WalkState { top_n: walk_effective_top(top_n) }
+    let w = WalkState { top_n: walk_effective_top(top_n), collect_types }
     let st = try { std.sys.Fs.stat(root)? } catch {
         std.sys.IoError { .. } => {
             return walk_finish(move w, root.clone(), false, timer.elapsed_ms())
@@ -452,10 +549,10 @@ pub fn walk_scan_prog(root: str, top_n: u64, mut prog: Progress) -> WalkSummary 
                 while start < pending.len() {
                     let end = if start + 16 < pending.len() { start + 16 } else { pending.len() }
                     let buckets: Vec<WalkBucket> = [
-                        WalkBucket { top_n: w.top_n, dirs: [] },
-                        WalkBucket { top_n: w.top_n, dirs: [] },
-                        WalkBucket { top_n: w.top_n, dirs: [] },
-                        WalkBucket { top_n: w.top_n, dirs: [] },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
                     ]
                     let bi: u64 = 0
                     let di = start
@@ -483,6 +580,7 @@ pub fn walk_scan_prog(root: str, top_n: u64, mut prog: Progress) -> WalkSummary 
         }
         .Symlink => {
             w.symlinks = w.symlinks + 1
+                        w.reparse_leaves = w.reparse_leaves + 1
         }
         .Other => {
             w.others = w.others + 1
@@ -504,10 +602,10 @@ test "walk effective top caps at 1000" {
 
 test "walk consider largest is bounded and keeps biggest" {
     let w = WalkState { top_n: 2 }
-    walk_consider_largest(mut w, "a", 10)
-    walk_consider_largest(mut w, "b", 30)
-    walk_consider_largest(mut w, "c", 20)
-    walk_consider_largest(mut w, "d", 5)
+    walk_consider_largest(mut w, "a", 10, 0)
+    walk_consider_largest(mut w, "b", 30, 0)
+    walk_consider_largest(mut w, "c", 20, 0)
+    walk_consider_largest(mut w, "d", 5, 0)
     assert w.largest.len() == 2
     let total = w.largest[0].size + w.largest[1].size
     assert total == 50
@@ -515,7 +613,7 @@ test "walk consider largest is bounded and keeps biggest" {
 
 test "walk consider largest with top 0 retains nothing" {
     let w = WalkState { top_n: 0 }
-    walk_consider_largest(mut w, "a", 10)
+    walk_consider_largest(mut w, "a", 10, 0)
     assert w.largest.len() == 0
 }
 
@@ -539,4 +637,24 @@ test "walk merge subtracts cross-partial hardlink duplicate" {
     assert total.apparent_bytes == 16384
     assert total.unique_bytes == 8192
     assert total.hardlink_aliases == 1
+}
+
+test "walk ext of name" {
+    assert walk_ext_of_name("movie.MKV") == "MKV"
+    assert walk_ext_of_name("archive.tar.gz") == "gz"
+    assert walk_ext_of_name("README") == "(none)"
+    assert walk_ext_of_name(".gitignore") == "(none)"
+    assert walk_ext_of_name("trailing.") == "(none)"
+    assert walk_ext_of_name("C:\\my.dir\\README") == "(none)"
+    assert walk_ext_of_name("D:\\Downloads/a.mkv") == "mkv"
+}
+
+test "walk type merge sums" {
+    let total = WalkState { top_n: 10, collect_types: true }
+    walk_type_add_n(mut total, "mkv", 2, 100)
+    walk_type_add_n(mut total, "mkv", 3, 50)
+    walk_type_add_n(mut total, "(none)", 1, 7)
+    assert total.types.len() == 2
+    assert total.types[0].files == 5
+    assert total.types[0].bytes == 150
 }

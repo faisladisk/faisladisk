@@ -163,5 +163,15 @@
   "time.years_ago": "{n} years ago",
   "misc.and_more": "… and {count} more (use --top {suggested} to see more)",
   "misc.total": "Total",
-  "misc.exit_incomplete_note": "Exit code 1: scan incomplete (some items skipped)."
+  "misc.exit_incomplete_note": "Exit code 1: scan incomplete (some items skipped).",
+  "doctor.os": "OS: {os} ({arch})",
+  "doctor.version": "FaislaDisk: {version} (Blood {blood} pinned, BLOOD_CPU=x86-64 build)",
+  "doctor.cores": "Logical CPUs: {count}",
+  "doctor.unknown": "unknown",
+  "doctor.admin_unknown": "Admin rights: unknown — assuming Standard scan (Fast scan needs admin)",
+  "doctor.drive_unknown": "Drive type/free space: unknown",
+  "bench.runs_line": "Runs (ms): {runs} · min {min} · max {max}",
+  "bench.unstable": "Warning: totals changed between runs — the folder changed during benchmarking.",
+  "error.runs_value": "Invalid --runs value '{value}' (expected 1-21).",
+  "scan.allocated": "Allocated on disk: {size} ({bytes} bytes, {source})"
 }

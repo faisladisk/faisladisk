@@ -18,6 +18,8 @@ pub fn help_text() -> str {
     s.push("  faisladisk scan <path> [--top N] [--json] [--lang en|ur]\n")
     s.push("  faisladisk largest <path> [--top N] [--json] [--lang en|ur]\n")
     s.push("  faisladisk types <path> [--top N] [--json] [--lang en|ur]\n")
+    s.push("  faisladisk doctor [--lang en|ur]\n")
+    s.push("  faisladisk bench <path> [--runs N] [--lang en|ur]\n")
     s.push("  faisladisk --help | --version\n")
     s.push("\n")
     s.push("Commands:\n")
@@ -28,13 +30,14 @@ pub fn help_text() -> str {
     s.push("  search         Planned: search by name pattern\n")
     s.push("  export         Planned: JSON/CSV export\n")
     s.push("  compare        Planned: compare two JSON exports\n")
-    s.push("  doctor         Planned: environment self-check\n")
-    s.push("  bench          Planned: benchmark harness\n")
+    s.push("  doctor         Environment self-check (unknown facts labelled)\n")
+    s.push("  bench <path>   Benchmark the scan engine (cold run labelled)\n")
     s.push("\n")
     s.push("Options:\n")
     s.push("  --top N        Max rows to show (1-100000, default 30)\n")
     s.push("  --json         JSON to stdout (progress suppressed)\n")
     s.push("  --quiet        Suppress scan progress on stderr\n")
+    s.push("  --runs N       Bench repetitions (1-21, default 5)\n")
     s.push("  --lang en|ur   English or Roman Urdu output (default en)\n")
     s.push("  -h, --help     Show this help\n")
     s.push("  -V, --version  Show version\n")
@@ -66,6 +69,7 @@ pub struct Parsed {
     json: bool = false
     quiet: bool = false
     lang: str = "en"
+    runs: u64 = 5
 }
 
 fn err2(msg: str) -> Parsed {
@@ -150,6 +154,86 @@ fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
     Parsed { action: cmd.clone(), path, top, json, quiet, lang }
 }
 
+
+fn parse_doctor_cmd(args: Vec<str>) -> Parsed {
+    let lang = "en"
+    let i: u64 = 1
+    loop {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            return Parsed { output: "Usage: faisladisk doctor [--lang en|ur]\n" }
+        } else if a == "--json" {
+            return err2("--json not supported for doctor yet")
+        } else if a == "--lang" {
+            if i + 1 >= args.len() { return err2("--lang needs a value (en or ur)") }
+            i = i + 1
+            if !valid_lang(args[i]) { return err2("invalid --lang value '${args[i]}' (expected en or ur)") }
+            lang = normalize_lang(args[i])
+        } else if a.starts_with("--lang=") {
+            let v = a[7..a.len()]
+            if !valid_lang(v) { return err2("invalid --lang value '$v' (expected en or ur)") }
+            lang = normalize_lang(v)
+        } else if a.starts_with("-") {
+            return err2("unknown option '$a' for doctor")
+        } else {
+            return err2("doctor takes no path")
+        }
+        i = i + 1
+    }
+    Parsed { action: "doctor", lang }
+}
+
+fn parse_bench_cmd(args: Vec<str>) -> Parsed {
+    let path = ""
+    let have_path = false
+    let runs: u64 = 5
+    let lang = "en"
+    let quiet = false
+    let i: u64 = 1
+    loop {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            return Parsed { output: "Usage: faisladisk bench <path> [--runs N] [--lang en|ur]\n" }
+        } else if a == "--json" {
+            return err2("--json not supported for bench yet")
+        } else if a == "--quiet" {
+            quiet = true
+        } else if a == "--runs" {
+            if i + 1 >= args.len() { return err2("--runs needs a value (1-21)") }
+            i = i + 1
+            runs = parse_top(args[i])
+            if runs < 1 || runs > 21 { return err2("invalid --runs value '${args[i]}' (expected 1-21)") }
+        } else if a.starts_with("--runs=") {
+            let v = a[7..a.len()]
+            runs = parse_top(v)
+            if runs < 1 || runs > 21 { return err2("invalid --runs value '$v' (expected 1-21)") }
+        } else if a == "--lang" {
+            if i + 1 >= args.len() { return err2("--lang needs a value (en or ur)") }
+            i = i + 1
+            if !valid_lang(args[i]) { return err2("invalid --lang value '${args[i]}' (expected en or ur)") }
+            lang = normalize_lang(args[i])
+        } else if a.starts_with("--lang=") {
+            let v = a[7..a.len()]
+            if !valid_lang(v) { return err2("invalid --lang value '$v' (expected en or ur)") }
+            lang = normalize_lang(v)
+        } else if a.starts_with("-") && a != "-" {
+            return err2("unknown option '$a' for bench")
+        } else if have_path {
+            return err2("unexpected extra argument '$a' (bench takes one path)")
+        } else {
+            path = a
+            have_path = true
+        }
+        i = i + 1
+    }
+    if !have_path {
+        return err2("bench needs a path, e.g. 'faisladisk bench C:\\' (path is never defaulted)")
+    }
+    Parsed { action: "bench", path, lang, quiet, runs }
+}
+
 pub fn parse_args(args: Vec<str>) -> Parsed {
     if args.len() == 0 {
         return err2("no command given")
@@ -170,8 +254,13 @@ pub fn parse_args(args: Vec<str>) -> Parsed {
     if cmd == "scan" || cmd == "largest" || cmd == "types" {
         return parse_scan_cmd(cmd, args)
     }
-    if cmd == "search" || cmd == "export" || cmd == "compare"
-        || cmd == "doctor" || cmd == "bench" {
+    if cmd == "doctor" {
+        return parse_doctor_cmd(args)
+    }
+    if cmd == "bench" {
+        return parse_bench_cmd(args)
+    }
+    if cmd == "search" || cmd == "export" || cmd == "compare" {
         return err2("command '$cmd' is planned but not implemented yet")
     }
     err2("unknown command '$cmd'")
@@ -263,6 +352,14 @@ fn summary_lines(s: WalkSummary, lang: str) -> str {
     out.push("files=${s.files} unique_files=${s.unique_files} dirs=${s.dirs} symlinks=${s.symlinks} others=${s.others} skipped=${s.skipped} zero_byte_files=${s.zero_byte_files}\n")
     out.push("total_unique=${format_size(s.unique_bytes)} (${s.unique_bytes} bytes)\n")
     out.push("total_apparent=${format_size(s.apparent_bytes)} (${s.apparent_bytes} bytes)\n")
+    if s.allocated_source != "unknown" {
+        let alloc_line = fill(fill(fill(t(lang, "scan.allocated"),
+            "size", format_size(s.unique_allocated + s.dir_allocated)),
+            "bytes", "${s.unique_allocated + s.dir_allocated}"),
+            "source", s.allocated_source.clone())
+        out.push(alloc_line)
+        out.push("\n")
+    }
     out.push("elapsed_ms=${s.elapsed_ms}\n")
     if s.skipped > 0 {
         out.push(fill(t(lang, "scan.skipped"), "count", "${s.skipped}"))
@@ -316,7 +413,9 @@ fn export_rows(s: WalkSummary, lang: str) -> Vec<ExportRow> {
     let rows: Vec<ExportRow> = []
     for f in s.largest {
         let v = verdict_for(f.path.clone(), false, -1)
-        let pct = if s.unique_bytes > 0 {
+        let pct = if s.allocated_source != "unknown" && s.unique_allocated > 0 {
+            f.allocated * 1000 / s.unique_allocated
+        } else if s.unique_bytes > 0 {
             f.size * 1000 / s.unique_bytes
         } else {
             0
@@ -324,7 +423,7 @@ fn export_rows(s: WalkSummary, lang: str) -> Vec<ExportRow> {
         rows.push(ExportRow {
             path: f.path.clone(),
             kind: "file",
-            allocated_bytes: 0,
+            allocated_bytes: f.allocated,
             logical_bytes: f.size,
             percent_tenths: pct,
             items: 1,
@@ -357,135 +456,43 @@ fn render_json(s: WalkSummary, lang: str, view: str) -> str fails { std.Malforme
         unaccounted_bytes: 0,
         excluded_bytes: 0,
         hardlink_duplicates: s.hardlink_aliases,
-        reparse_leaves: s.symlinks,
-        cloud_placeholders: 0,
+        reparse_leaves: s.reparse_leaves,
+        cloud_placeholders: s.cloud_placeholders,
+        allocated_source: s.allocated_source.clone(),
+        unique_allocated_bytes: s.unique_allocated,
         view: view.clone(),
     }
     json_document(summary, export_rows(s, lang))?
 }
 
-// ---- types (extension breakdown; own pass, walker has no ext data) --------
+// ---- types (extension breakdown folded into the walk, Sprint 4) --------
+// WalkSummary.types from collect_types=true; apparent logical bytes,
+// hardlink aliases per name (docs/TYPES_FOLD.md parity contract).
 
-pub struct TypeTotal {
-    ext: str
-    files: u64 = 0
-    bytes: u64 = 0
-}
-
-fn ext_of_name(name: str) -> str {
-    let lower_name = name.clone()
-    let i = lower_name.len()
-    loop {
-        if i == 0 { break }
-        i = i - 1
-        let c = lower_name[i..i + 1]
-        if c == "." {
-            if i == 0 {
-                return "(none)"
-            }
-            let ext = lower_name[i + 1..lower_name.len()]
-            if ext.len() == 0 || ext.len() > 16 {
-                return "(none)"
-            }
-            return ext.clone()
-        }
-        if c == "/" || c == "\\" {
-            break
-        }
-    }
-    "(none)"
-}
-
-struct TypeState {
-    types: Vec<TypeTotal> = []
-    files: u64 = 0
-    bytes: u64 = 0
-    skipped: u64 = 0
-}
-
-fn type_add(mut st: TypeState, ext: str, size: u64) {
-    let i: u64 = 0
-    while i < st.types.len() {
-        if st.types[i].ext == ext {
-            st.types[i].files = st.types[i].files + 1
-            st.types[i].bytes = st.types[i].bytes + size
-            return
-        }
-        i = i + 1
-    }
-    st.types.push(TypeTotal { ext: ext.clone(), files: 1, bytes: size })
-}
-
-fn type_walk(mut st: TypeState, move dir: str) needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(dir)? } catch {
-        std.sys.IoError { .. } => {
-            st.skipped = st.skipped + 1
-            return
-        }
-    }
-    for e in entries {
-        let path = if dir.ends_with("/") { "$dir${e.name}" } else { "$dir/${e.name}" }
-        let stat = try { std.sys.Fs.stat(path)? } catch {
-            std.sys.IoError { .. } => {
-                st.skipped = st.skipped + 1
-                continue
-            }
-        }
-        match stat.kind {
-            .File => {
-                st.files = st.files + 1
-                st.bytes = st.bytes + stat.len
-                type_add(mut st, ext_of_name(e.name.clone()), stat.len)
-            }
-            .Dir => type_walk(mut st, move path),
-            .Symlink => {}
-            .Other => {}
-        }
-    }
-}
-
-// Returns (ok, rendered, exit_code)
-fn run_types(p: Parsed) -> (bool, str, u8) needs { std.sys.Fs } fails { std.Malformed } {
-    let root_stat = try { std.sys.Fs.stat(p.path)? } catch {
-        std.sys.IoError { .. } => return (false, "", 2)
-    }
-    let st = TypeState {}
-    match root_stat.kind {
-        .Dir => type_walk(mut st, move p.path.clone()),
-        .File => {
-            st.files = 1
-            st.bytes = root_stat.len
-            type_add(mut st, ext_of_name(p.path.clone()), root_stat.len)
-        }
-        .Symlink => {}
-        .Other => {}
-    }
-    let types = st.types
-    types.sort_by { (a: TypeTotal, b: TypeTotal) -> std.Ordering => b.bytes.cmp(a.bytes) }
-    let code: u8 = if st.skipped > 0 { 1 } else { 0 }
+fn render_types(s: WalkSummary, p: Parsed) -> str fails { std.Malformed } {
     if p.json {
-        let out = "{\"tool\":\"faisladisk\",\"version\":\"0.1.0-alpha\",\"command\":\"types\",\"root\":\"${json_escape(p.path.clone())?}\",\"files\":${st.files},\"total_bytes\":${st.bytes},\"skipped\":${st.skipped},\"types\":["
+        let out = "{\"tool\":\"faisladisk\",\"version\":\"0.1.0-alpha\",\"command\":\"types\",\"root\":\"${json_escape(p.path.clone())?}\",\"files\":${s.files},\"total_bytes\":${s.apparent_bytes},\"skipped\":${s.skipped},\"types\":["
         let shown: u64 = 0
-        for ty in types {
+        for ty in s.types {
             if shown >= p.top { break }
             if shown > 0 { out.push(",") }
             out.push("{\"ext\":\"${json_escape(ty.ext.clone())?}\",\"files\":${ty.files},\"bytes\":${ty.bytes}}")
             shown = shown + 1
         }
         out.push("]}\n")
-        return (true, out, code)
+        return out
     }
     let out = "FaislaDisk types: ${p.path}\n"
-    out.push("files=${st.files} total=${format_size(st.bytes)} (${st.bytes} bytes) skipped=${st.skipped}\n\n")
+    out.push("files=${s.files} total=${format_size(s.apparent_bytes)} (${s.apparent_bytes} bytes) skipped=${s.skipped}\n\n")
     let shown2: u64 = 0
-    for ty in types {
+    for ty in s.types {
         if shown2 >= p.top { break }
         out.push("  ${format_size(ty.bytes)}  ${ty.files} files  .${ty.ext}\n")
         shown2 = shown2 + 1
     }
     out.push(t(p.lang.clone(), "app.readonly_note"))
     out.push("\n")
-    (true, out, code)
+    out
 }
 
 // ---- entry ------------------------------------------------------------------
@@ -501,25 +508,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             }
             return p.code
         }
-        if p.action == "types" {
-            let (ok, rendered, code) = try { run_types(p.clone())? } catch {
-                std.Malformed { .. } => {
-                    std.sys.Stdio.write_err_bytes("error: internal encoding failure\n")?
-                    return 3
-                }
-            }
-            if !ok {
+        if p.action == "doctor" {
+            std.sys.Stdio.write_out(doctor_render(doctor_probe(), p.lang.clone()))?
+            return 0
+        }
+        if p.action == "bench" {
+            let r = bench_run(p.path.clone(), p.runs)
+            if !r.ok {
                 let msg = fill(t(p.lang.clone(), "error.path_not_found"), "path", p.path.clone())
                 std.sys.Stdio.write_err_bytes("$msg\n")?
                 return 2
             }
-            std.sys.Stdio.write_out(rendered)?
-            return code
+            std.sys.Stdio.write_out(bench_render(r.clone(), p.path.clone(), p.runs, p.lang.clone()))?
+            let bcode: u8 = if r.skipped > 0 { 1 } else { 0 }
+            return bcode
         }
         // scan / largest (progress: stderr, 500 ms low-spec throttle,
         // suppressed for --json/--quiet/non-TTY inside progress_new)
         let prog = progress_new(p.json, p.quiet, 500, t(p.lang.clone(), "progress.scanning"), false)
-        let s = walk_scan_prog(p.path.clone(), p.top, mut prog)
+        let s = walk_scan_prog(p.path.clone(), p.top, p.action == "types", mut prog)
         progress_finish(mut prog)
         if !s.ok {
             let msg = fill(t(p.lang.clone(), "error.path_not_found"), "path", p.path.clone())
@@ -527,6 +534,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             return 2
         }
         let code: u8 = if s.skipped > 0 { 1 } else { 0 }
+        if p.action == "types" {
+            let rendered = try { render_types(s, p.clone())? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.write_err_bytes("error: internal encoding failure\n")?
+                    return 3
+                }
+            }
+            std.sys.Stdio.write_out(rendered)?
+            return code
+        }
         if p.json {
             let view = if p.action == "largest" { "largest" } else { "folders" }
             let doc = try { render_json(s, p.lang.clone(), view)? } catch {
@@ -612,11 +629,19 @@ test "scan help" {
     assert r.1.contains("Usage: faisladisk scan")
 }
 
-test "ext of name" {
-    assert ext_of_name("movie.MKV") == "MKV"
-    assert ext_of_name("archive.tar.gz") == "gz"
-    assert ext_of_name("README") == "(none)"
-    assert ext_of_name(".gitignore") == "(none)"
+test "doctor and bench parse" {
+    assert parse_args(["doctor"]).action == "doctor"
+    assert parse_args(["doctor", "--lang", "ur"]).lang == "ur-roman"
+    assert run(["doctor", "C:\\"]).0 == 2
+    assert run(["doctor", "--json"]).0 == 2
+    assert parse_args(["bench", ".", "--runs", "3"]).runs == 3
+    assert parse_args(["bench", ".", "--runs=3"]).runs == 3
+    assert run(["bench"]).0 == 2
+    assert run(["bench", ".", "--runs", "0"]).0 == 2
+    assert run(["bench", ".", "--runs", "22"]).0 == 2
+    assert run(["bench", ".", "--runs", "abc"]).0 == 2
+    assert run(["bench", ".", "--fast"]).0 == 2
+    assert run(["bench", ".", "extra"]).0 == 2
 }
 
 test "render scan has verdict column" {

@@ -77,3 +77,11 @@ Unknown numeric drive fields: pass `0` (schema has no nulls in v1).
   if Lane 4 wants whole-scan totals, pass all rows or extend the API here first.
 - Types view rows (`category/extensions/...`) are **not** in this module yet;
   same escapers apply when that view lands.
+
+## Sprint 4 allocated fields
+- `ExportSummary.allocated_source` + `unique_allocated_bytes` added;
+  JSON `scan.allocated_source` / `scan.unique_allocated_bytes` are additive
+  under schema `faisladisk.export/1`. Row `allocated_bytes` is real only
+  when source != "unknown" (0 = unknown on Fs walk). Percent uses allocated
+  denominator when known, else logical. Missing `allocated_source` in old
+  files means "unknown".

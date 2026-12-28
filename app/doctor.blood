@@ -1,0 +1,281 @@
+namespace faisladisk
+
+// Doctor + bench (Sprint 4, per docs/DOCTOR_WIRING.md). Std-only:
+// unknown facts print as unknown, never guessed. FFI probes (admin,
+// AVX2 on Windows, drive, peak RAM) wait for the enumeration FFI
+// mechanism — adding kernel32 externs to the app package breaks the
+// Linux link today (proven Sprint 4: undefined symbol GetTickCount64).
+
+pub struct DoctorInfo {
+    pub os: str
+    pub arch: str
+    pub cpu_model: str
+    pub avx2: str
+    pub cores: u64
+    pub admin: str
+    pub drive_line: str
+}
+
+pub struct BenchResult {
+    pub ok: bool
+    pub runs_ns: Vec<u64>
+    pub median_ns: u64
+    pub items: u64
+    pub files: u64
+    pub unique_bytes: u64
+    pub skipped: u64
+    pub totals_stable: bool
+}
+
+pub fn doctor_median_u64(mut xs: Vec<u64>) -> u64 {
+    if xs.len() == 0 { return 0 }
+    xs.sort_by { (a: u64, b: u64) -> std.Ordering => a.cmp(b) }
+    xs[xs.len() / 2]
+}
+
+fn doctor_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch {
+        std.NotFound { .. } => fallback
+    }
+}
+
+fn doctor_linux_cpuinfo() -> (str, str, u64) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch {
+        std.sys.IoError { .. } => return ("", "unknown", 0)
+        std.Malformed { .. } => return ("", "unknown", 0)
+    }
+    let model = ""
+    let avx2 = "unknown"
+    let cores: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("processor") && line.contains(":") {
+            cores = cores + 1
+        }
+        if model == "" && line.starts_with("model name") {
+            let parts = line.split(":")
+            if parts.len() > 1 { model = parts[1].trim().clone() }
+        }
+        if line.starts_with("flags") {
+            avx2 = if line.contains(" avx2 ") { "yes" } else { "no" }
+        }
+    }
+    (model, avx2, cores)
+}
+
+fn doctor_os_name() -> str {
+    match std.os.target() {
+        .Linux => "Linux"
+        .Windows => "Windows"
+        .MacOs => "macOS"
+        .Wasm => "Wasm"
+    }
+}
+
+fn doctor_arch_name() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+}
+
+pub fn doctor_probe() -> DoctorInfo needs { std.sys.Env, std.sys.Fs } {
+    let (model, avx2, linux_cores) = doctor_linux_cpuinfo()
+    let cpu_model = if model != "" {
+        model
+    } else {
+        doctor_env_or("PROCESSOR_IDENTIFIER", "")
+    }
+    let env_cores = std.num.parse_u64(doctor_env_or("NUMBER_OF_PROCESSORS", "")) ?? 0
+    let cores = if linux_cores > 0 { linux_cores } else { env_cores }
+    DoctorInfo {
+        os: doctor_os_name(),
+        arch: doctor_arch_name(),
+        cpu_model,
+        avx2,
+        cores,
+        admin: "unknown",
+        drive_line: "",
+    }
+}
+
+fn doctor_fill(template: str, key: str, value: str) -> str {
+    template.replace("{$key}", value)
+}
+
+fn doctor_yes_no(lang: str, v: str) -> str {
+    if v == "yes" {
+        t(lang, "doctor.yes")
+    } else if v == "no" {
+        t(lang, "doctor.no")
+    } else {
+        t(lang, "doctor.unknown")
+    }
+}
+
+pub fn doctor_render(info: DoctorInfo, lang: str) -> str {
+    let out = t(lang, "doctor.title")
+    out.push("\n")
+    out.push(doctor_fill(doctor_fill(t(lang, "doctor.os"), "os", info.os.clone()), "arch", info.arch.clone()))
+    out.push("\n")
+    out.push(doctor_fill(doctor_fill(t(lang, "doctor.version"), "version", "0.1.0-alpha"), "blood", "0.0.25"))
+    out.push("\n")
+    let cpu = if info.cpu_model == "" { t(lang, "doctor.unknown") } else { info.cpu_model.clone() }
+    out.push(doctor_fill(doctor_fill(t(lang, "doctor.cpu"), "cpu", cpu), "avx2", doctor_yes_no(lang, info.avx2.clone())))
+    out.push("\n")
+    if info.cores > 0 {
+        out.push(doctor_fill(t(lang, "doctor.cores"), "count", "${info.cores}"))
+        out.push("\n")
+    }
+    if info.admin == "yes" {
+        out.push(t(lang, "doctor.admin_yes"))
+    } else if info.admin == "no" {
+        out.push(t(lang, "doctor.admin_no"))
+    } else {
+        out.push(t(lang, "doctor.admin_unknown"))
+    }
+    out.push("\n")
+    if info.drive_line == "" {
+        out.push(t(lang, "doctor.drive_unknown"))
+    } else {
+        out.push(info.drive_line.clone())
+    }
+    out.push("\n")
+    out
+}
+
+pub fn bench_run(path: str, runs: u64) -> BenchResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let runs_ns: Vec<u64> = []
+    let ok = true
+    let items: u64 = 0
+    let files: u64 = 0
+    let unique_bytes: u64 = 0
+    let skipped: u64 = 0
+    let stable = true
+    let i: u64 = 0
+    while i < runs {
+        let timer = std.time.Timer.start()
+        let s = walk_scan(path.clone(), 0)
+        runs_ns.push(timer.elapsed_ns())
+        if !s.ok {
+            ok = false
+            break
+        }
+        let run_items = s.files + s.dirs + s.symlinks + s.others
+        if i == 0 {
+            items = run_items
+            files = s.files
+            unique_bytes = s.unique_bytes
+            skipped = s.skipped
+        } else if run_items != items || s.files != files || s.unique_bytes != unique_bytes {
+            stable = false
+        }
+        i = i + 1
+    }
+    // Warm median: runs 2..N when N>=3, else all runs (DOCTOR_WIRING §3).
+    let warm: Vec<u64> = []
+    let j: u64 = if runs_ns.len() >= 3 { 1 } else { 0 }
+    while j < runs_ns.len() {
+        warm.push(runs_ns[j])
+        j = j + 1
+    }
+    BenchResult {
+        ok,
+        runs_ns,
+        median_ns: doctor_median_u64(mut warm),
+        items,
+        files,
+        unique_bytes,
+        skipped,
+        totals_stable: stable,
+    }
+}
+
+fn bench_seconds_text(ns: u64) -> str {
+    let ms = ns / 1000000
+    let whole = ms / 1000
+    let frac = ms % 1000
+    if frac < 10 {
+        "$whole.00$frac"
+    } else if frac < 100 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+pub fn bench_render(r: BenchResult, path: str, runs: u64, lang: str) -> str {
+    let out = doctor_fill(doctor_fill(doctor_fill(t(lang, "bench.title"),
+        "path", path), "runs", "$runs"), "mode", t(lang, "scan.mode.standard"))
+    out.push("\n")
+    let rate = if r.median_ns > 0 { r.items * 1000000000 / r.median_ns } else { 0 }
+    out.push(doctor_fill(doctor_fill(doctor_fill(doctor_fill(t(lang, "bench.result"),
+        "seconds", bench_seconds_text(r.median_ns)),
+        "items", "${r.items}"), "rate", "$rate"), "ram", t(lang, "doctor.unknown")))
+    out.push("\n")
+    if r.runs_ns.len() > 0 {
+        out.push(doctor_fill(t(lang, "bench.note"), "seconds", bench_seconds_text(r.runs_ns[0])))
+        out.push("\n")
+    }
+    let runs_ms = ""
+    let mn: u64 = 0
+    let mx: u64 = 0
+    let first = true
+    for ns in r.runs_ns {
+        let ms = ns / 1000000
+        if first {
+            mn = ms
+            mx = ms
+            first = false
+        } else {
+            runs_ms.push(",")
+            if ms < mn { mn = ms }
+            if ms > mx { mx = ms }
+        }
+        runs_ms.push("$ms")
+    }
+    out.push(doctor_fill(doctor_fill(doctor_fill(t(lang, "bench.runs_line"),
+        "runs", runs_ms), "min", "$mn"), "max", "$mx"))
+    out.push("\n")
+    out.push("runs_ms=$runs_ms median_ms=${r.median_ns / 1000000} items=${r.items} files=${r.files} unique_bytes=${r.unique_bytes} skipped=${r.skipped} items_per_sec=$rate\n")
+    if !r.totals_stable {
+        out.push(t(lang, "bench.unstable"))
+        out.push("\n")
+    }
+    out
+}
+
+test "doctor median" {
+    let a: Vec<u64> = [5, 1, 3]
+    assert doctor_median_u64(mut a) == 3
+    let b: Vec<u64> = [10]
+    assert doctor_median_u64(mut b) == 10
+    let c: Vec<u64> = []
+    assert doctor_median_u64(mut c) == 0
+}
+
+test "doctor render n4200 shape honest unknown" {
+    let info = DoctorInfo {
+        os: "Windows", arch: "x86_64",
+        cpu_model: "Intel64 Family 6 Model 92 Stepping 9",
+        avx2: "unknown", cores: 4, admin: "unknown", drive_line: "",
+    }
+    let out = doctor_render(info, "en")
+    assert out.contains("AVX2: unknown")
+    assert out.contains("Admin rights: unknown")
+    assert !out.contains("Admin rights: yes")
+    assert !out.contains("Admin rights: no")
+    let ur = doctor_render(info, "ur-roman")
+    assert ur.contains("na-maloom")
+}
+
+test "bench render unstable warning" {
+    let r = BenchResult {
+        ok: true, runs_ns: [3000000000, 1000000000, 1100000000],
+        median_ns: 1100000000, items: 100, files: 90,
+        unique_bytes: 12345, skipped: 0, totals_stable: false,
+    }
+    let out = bench_render(r, "/tmp/x", 3, "en")
+    assert out.contains("median_ms=1100")
+    assert out.contains("Warning: totals changed")
+    assert out.contains("peak RAM unknown")
+}

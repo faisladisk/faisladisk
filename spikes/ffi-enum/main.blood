@@ -1,0 +1,501 @@
+namespace ffienum
+
+// FaislaDisk — Windows FFI directory enumeration draft (Sprint 4 Lane 1).
+//
+// STATUS: UNCOMPILED-ON-WINDOWS. `blood check`/`blood test` on Linux only.
+// The pure parser (parse_dir_buffer) is fully tested here against synthetic
+// FILE_ID_EXTD_DIR_INFO buffers; the Win32 sequence (enum_dir) is a typed
+// skeleton whose link + runtime behaviour must be proven on the
+// windows-2022 CI runner, then on Zefi's N4200 (docs/FFI_ALLOCATED.md
+// CI proof plan, fixtures 1-9). No app/ wiring in this lane.
+//
+// Why: per-file stat is 93% of walk syscall time (Sprint 3 speed lane) and
+// allocated size is not available from std Fs at all. One
+// GetFileInformationByHandleEx(FileIdExtdDirectoryInfo) call per 64 KiB of
+// directory entries returns AllocationSize, EndOfFile, attrs, reparse tag
+// and 128-bit FileId for every child — replacing Fs.list + Fs.stat on
+// Windows and removing syscalls instead of adding them.
+
+// ---------------------------------------------------------------------------
+// Constants (Win32 SDK values; re-verify against SDK headers in CI)
+// ---------------------------------------------------------------------------
+
+pub const FILE_LIST_DIRECTORY: u32 = 0x0000_0001u32
+pub const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const FILE_SHARE_DELETE: u32 = 0x0000_0004u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000u32
+pub const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000u32
+pub const INVALID_HANDLE_RAW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// FILE_INFO_BY_HANDLE_CLASS values (verify in CI against winbase.h)
+pub const FILE_ID_EXTD_DIRECTORY_INFO_CLASS: i32 = 0x13i32
+pub const FILE_ID_BOTH_DIRECTORY_INFO_CLASS: i32 = 0x0Ai32
+pub const FILE_FULL_DIRECTORY_INFO_CLASS: i32 = 0x0Ei32
+
+pub const ERROR_NO_MORE_FILES: u32 = 18u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+
+pub const ATTR_DIRECTORY: u32 = 0x0000_0010u32
+pub const ATTR_REPARSE_POINT: u32 = 0x0000_0400u32
+pub const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000u32
+pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000u32
+
+pub const TAG_SYMLINK: u32 = 0xA000_000Cu32
+pub const TAG_JUNCTION: u32 = 0xA000_0003u32
+
+pub const ENUM_BUFFER_BYTES: u64 = 65_536u64
+pub const ENTRY_HEADER_BYTES: u64 = 88u64
+// Sentinel returned by enum_dir when the kernel buffer fails parsing —
+// distinct from every real Win32 error so the caller can count it apart.
+pub const ERR_CORRUPT_BUFFER: u32 = 0xFFFF_FFFFu32
+
+@repr(transparent)
+pub struct WinHandle {
+    priv raw: u64
+}
+
+pub fn handle_is_invalid(h: WinHandle) -> bool {
+    h.raw == INVALID_HANDLE_RAW
+}
+
+// shareable: PoolTasks walk workers will enumerate directories in parallel
+// (guide concurrency: workers reach only shareable services). Each worker
+// owns its own 64 KiB buffer; no shared mutable state crosses the FFI.
+shareable extern service Kernel32 {
+    fn create_file_w(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security_attrs: Option<std.ffi.Ptr<u8>>,
+        disposition: u32,
+        flags: u32,
+        template_file: Option<WinHandle>,
+    ) -> WinHandle = "CreateFileW"
+
+    fn close_handle(h: WinHandle) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+
+    // The one enumeration call. @ptr mut buf = flat u8*; explicit u32 size
+    // because Win32 takes DWORD, not the size_t a plain slice injects.
+    // NOTE: src/ffi binds this same symbol twice more (typed struct
+    // variants); whether a third binding links is CI checklist item R1.
+    fn get_dir_info_extd(
+        h: WinHandle,
+        class: i32,
+        @ptr mut buf: [u8],
+        size: u32,
+    ) -> i32 = "GetFileInformationByHandleEx"
+}
+
+// ---------------------------------------------------------------------------
+// Pure parser — tested on Linux, no FFI. This is the part that must be
+// right before CI so the Windows run only proves the syscall.
+//
+// FILE_ID_EXTD_DIR_INFO layout (88-byte header, name UTF-16LE, no NUL,
+// FileNameLength in bytes):
+//   0 NextEntryOffset u32 | 4 FileIndex u32 | 8 CreationTime i64
+//   16 LastAccessTime i64 | 24 LastWriteTime i64 | 32 ChangeTime i64
+//   40 EndOfFile i64 | 48 AllocationSize i64 | 56 FileAttributes u32
+//   60 FileNameLength u32 | 64 EaSize u32 | 68 ReparsePointTag u32
+//   72 FileId 16B | 88 FileName UTF-16LE
+// Untrusted-input parsing: every field bounds-checked, NextEntryOffset
+// must be 8-aligned, forward, and land inside the valid region.
+// ---------------------------------------------------------------------------
+
+pub struct DirEntryInfo {
+    pub name_utf16: Vec<u16>
+    pub logical: u64
+    pub allocated: u64
+    pub attrs: u32
+    pub reparse_tag: u32
+    pub file_id_lo: u64
+    pub file_id_hi: u64
+    pub write_filetime: i64
+}
+
+fn rd_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+fn rd_u64(buf: [u8], off: u64) -> u64 {
+    rd_u32(buf, off).to_u64() | (rd_u32(buf, off + 4).to_u64() << 32u64)
+}
+
+// Parse one enumeration buffer. `valid` is the byte count the kernel
+// filled (<= buf.len()). Returns (entries, ok); ok=false on any bounds
+// violation — caller aborts this directory and counts it skipped, never
+// resyncs (same discipline as the MFT parser).
+pub fn parse_dir_buffer(buf: [u8], valid: u64) -> (Vec<DirEntryInfo>, bool) {
+    let out: Vec<DirEntryInfo> = []
+    if valid > buf.len() {
+        return (out, false)
+    }
+    let off: u64 = 0
+    while true {
+        if off + ENTRY_HEADER_BYTES > valid {
+            return (out, false)
+        }
+        let next = rd_u32(buf, off).to_u64()
+        let name_bytes = rd_u32(buf, off + 60).to_u64()
+        // Name is UTF-16: byte count must be even and inside the buffer.
+        if name_bytes % 2 != 0 {
+            return (out, false)
+        }
+        if off + ENTRY_HEADER_BYTES + name_bytes > valid {
+            return (out, false)
+        }
+        let attrs = rd_u32(buf, off + 56)
+        let name: Vec<u16> = []
+        let i: u64 = 0
+        while i < name_bytes {
+            name.push(
+                buf[off + ENTRY_HEADER_BYTES + i].to_u16()
+                    | (buf[off + ENTRY_HEADER_BYTES + i + 1].to_u16() << 8u16),
+            )
+            i = i + 2
+        }
+        out.push(DirEntryInfo {
+            name_utf16: name,
+            logical: rd_u64(buf, off + 40),
+            allocated: rd_u64(buf, off + 48),
+            attrs: attrs,
+            // Tag is only valid when the reparse attr is set; otherwise the
+            // field is reserved and must not leak into verdicts.
+            reparse_tag: if attrs & ATTR_REPARSE_POINT != 0u32 {
+                rd_u32(buf, off + 68)
+            } else {
+                0u32
+            },
+            file_id_lo: rd_u64(buf, off + 72),
+            file_id_hi: rd_u64(buf, off + 80),
+            write_filetime: rd_u64(buf, off + 24).to_i64(),
+        })
+        if next == 0 {
+            return (out, true)
+        }
+        // Next entry must be 8-aligned, strictly forward, and leave room
+        // for at least a header inside the valid region.
+        if next % 8 != 0 || off + next <= off {
+            return (out, false)
+        }
+        if off + next + ENTRY_HEADER_BYTES > valid {
+            return (out, false)
+        }
+        off = off + next
+    }
+    (out, false)
+}
+
+// Classification helpers the walker will use (pure, tested).
+pub fn entry_is_dir(e: DirEntryInfo) -> bool {
+    e.attrs & ATTR_DIRECTORY != 0u32
+}
+
+pub fn entry_is_reparse(e: DirEntryInfo) -> bool {
+    e.attrs & ATTR_REPARSE_POINT != 0u32
+}
+
+// Never open these: opening a recall placeholder can hydrate cloud data.
+pub fn entry_never_open(e: DirEntryInfo) -> bool {
+    e.attrs & (ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic buffer builder — test fixture + future fuzz seed generator.
+// Builds one entry; `next` is NextEntryOffset (0 = last). Caller pads the
+// returned vec to `next` bytes when chaining entries.
+// ---------------------------------------------------------------------------
+
+fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        buf.push(((v >> (i * 8)) & 0xFFu64).to_u8())
+        i = i + 1
+    }
+}
+
+pub fn build_entry(
+    next: u32,
+    name: [u16],
+    logical: u64,
+    allocated: u64,
+    attrs: u32,
+    tag: u32,
+    id_lo: u64,
+    id_hi: u64,
+    write_filetime: i64,
+) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u32_le(mut buf, next)
+    push_u32_le(mut buf, 0u32) // FileIndex
+    push_u64_le(mut buf, 0u64) // CreationTime
+    push_u64_le(mut buf, 0u64) // LastAccessTime
+    push_u64_le(mut buf, write_filetime.to_u64())
+    push_u64_le(mut buf, 0u64) // ChangeTime
+    push_u64_le(mut buf, logical)
+    push_u64_le(mut buf, allocated)
+    push_u32_le(mut buf, attrs)
+    push_u32_le(mut buf, (name.len() * 2).to_u32())
+    push_u32_le(mut buf, 0u32) // EaSize
+    push_u32_le(mut buf, tag)
+    push_u64_le(mut buf, id_lo)
+    push_u64_le(mut buf, id_hi)
+    for unit in name {
+        buf.push((unit & 0xFFu16).to_u8())
+        buf.push(((unit >> 8u16) & 0xFFu16).to_u8())
+    }
+    buf
+}
+
+// Pad buf with zeros up to `target` bytes (entry alignment in fixtures).
+pub fn pad_to(move buf: Vec<u8>, target: u64) -> Vec<u8> {
+    while buf.len() < target {
+        buf.push(0u8)
+    }
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// Win32 sequence skeleton. Typed, not runtime-proven.
+// ---------------------------------------------------------------------------
+
+pub fn utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+// Enumerate one directory. Caller prepends \\?\ for long paths and owns
+// the reusable 64 KiB buffer (one per worker). Returns (entries, error):
+// error 0 = complete (ERROR_NO_MORE_FILES reached); otherwise the Win32
+// error or ERR_CORRUPT_BUFFER, with entries gathered so far — caller
+// decides skip vs fallback-ladder step (docs/FFI_ALLOCATED.md).
+pub fn enum_dir(path: str, mut buf: Vec<u8>) -> (Vec<DirEntryInfo>, u32)
+    needs { Kernel32 } {
+    let all: Vec<DirEntryInfo> = []
+    if buf.len() < ENTRY_HEADER_BYTES {
+        return (all, ERROR_INVALID_PARAMETER)
+    }
+    let wide = utf16_nul(path)
+    let h = Kernel32.create_file_w(
+        wide,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        .None,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        .None,
+    )
+    if handle_is_invalid(h) {
+        return (all, Kernel32.get_last_error())
+    }
+    let buf_len = buf.len()
+    while true {
+        let ok = Kernel32.get_dir_info_extd(
+            h,
+            FILE_ID_EXTD_DIRECTORY_INFO_CLASS,
+            mut buf,
+            buf_len.to_u32(),
+        )
+        if ok == 0 {
+            let err = Kernel32.get_last_error()
+            let _ = Kernel32.close_handle(h)
+            if err == ERROR_NO_MORE_FILES {
+                return (all, 0u32)
+            }
+            return (all, err)
+        }
+        // Kernel fills from offset 0; we cannot know the exact valid byte
+        // count from this API, so parse against the full buffer — the
+        // NextEntryOffset chain terminates at the last entry (next=0),
+        // and stale bytes beyond it are never read. Bounds checks still
+        // guard every field against buf.len().
+        let (entries, parsed) = parse_dir_buffer(buf, buf_len)
+        if !parsed {
+            let _ = Kernel32.close_handle(h)
+            return (all, ERR_CORRUPT_BUFFER)
+        }
+        for e in entries {
+            // for-elements are borrowed; keep an owned copy.
+            all.push(DirEntryInfo {
+                name_utf16: e.name_utf16.clone(),
+                logical: e.logical,
+                allocated: e.allocated,
+                attrs: e.attrs,
+                reparse_tag: e.reparse_tag,
+                file_id_lo: e.file_id_lo,
+                file_id_hi: e.file_id_hi,
+                write_filetime: e.write_filetime,
+            })
+        }
+    }
+    (all, ERR_CORRUPT_BUFFER)
+}
+
+// Smoke entry: tick line proves the kernel32 link in CI (same contract as
+// src/ffi). Real probe mode (`probe <dir>` printing name/logical/allocated/
+// attrs/tag/id lines for the CI fixture asserts) is integration work once
+// argv handling is wired — see docs/FFI_ALLOCATED.md CI proof plan.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Kernel32 } {
+        let ticks = Kernel32.get_tick_count64()
+        std.sys.Stdio.write_out("tick=${ticks}\n")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure parser only, runnable on Linux.
+// ---------------------------------------------------------------------------
+
+test "single file entry" {
+    let buf = build_entry(
+        0u32, [0x61u16, 0x2Eu16, 0x74u16, 0x78u16, 0x74u16], // a.txt
+        100u64, 4096u64, 0x20u32, 0u32,
+        0x1122_3344_5566_7788u64, 0u64, 133_500_000_000_000_000i64,
+    )
+    let (entries, ok) = parse_dir_buffer(buf, buf.len())
+    assert ok
+    assert entries.len() == 1
+    assert entries[0].logical == 100
+    assert entries[0].allocated == 4096
+    assert entries[0].attrs == 0x20u32
+    assert entries[0].reparse_tag == 0u32
+    assert entries[0].file_id_lo == 0x1122_3344_5566_7788u64
+    assert entries[0].file_id_hi == 0
+    assert entries[0].write_filetime == 133_500_000_000_000_000i64
+    assert entries[0].name_utf16.len() == 5
+    assert entries[0].name_utf16[0] == 0x61u16
+    assert !entry_is_dir(entries[0])
+}
+
+test "two entries chained by NextEntryOffset" {
+    let first = build_entry(
+        96u32, [0x64u16], // "d" — 88+2=90, padded to 96 (8-aligned)
+        0u64, 4096u64, ATTR_DIRECTORY, 0u32, 7u64, 0u64, 0i64,
+    )
+    let buf = pad_to(move first, 96u64)
+    let second = build_entry(
+        0u32, [0x66u16, 0x2Eu16, 0x62u16, 0x69u16, 0x6Eu16], // f.bin
+        5_000_000u64, 5_005_312u64, 0x20u32, 0u32, 8u64, 0u64, 0i64,
+    )
+    for b in second {
+        buf.push(b)
+    }
+    let (entries, ok) = parse_dir_buffer(buf, buf.len())
+    assert ok
+    assert entries.len() == 2
+    assert entry_is_dir(entries[0])
+    assert entries[0].file_id_lo == 7
+    assert entries[1].logical == 5_000_000
+    assert entries[1].allocated == 5_005_312
+    assert entries[1].name_utf16.len() == 5
+}
+
+test "reparse tag only when attr set" {
+    let link = build_entry(
+        0u32, [0x6Cu16], 0u64, 0u64,
+        ATTR_REPARSE_POINT, TAG_SYMLINK, 9u64, 0u64, 0i64,
+    )
+    let (a, ok_a) = parse_dir_buffer(link, link.len())
+    assert ok_a
+    assert entry_is_reparse(a[0])
+    assert a[0].reparse_tag == TAG_SYMLINK
+    // Same tag bytes without the attr: reserved field, must read as 0.
+    let plain = build_entry(
+        0u32, [0x6Cu16], 0u64, 0u64,
+        0x20u32, TAG_SYMLINK, 9u64, 0u64, 0i64,
+    )
+    let (b, ok_b) = parse_dir_buffer(plain, plain.len())
+    assert ok_b
+    assert !entry_is_reparse(b[0])
+    assert b[0].reparse_tag == 0u32
+}
+
+test "cloud recall attrs mean never open" {
+    let cloud = build_entry(
+        0u32, [0x63u16], 1_000_000u64, 0u64,
+        ATTR_REPARSE_POINT | ATTR_RECALL_ON_DATA_ACCESS,
+        0x9000_001Au32, 10u64, 0u64, 0i64,
+    )
+    let (entries, ok) = parse_dir_buffer(cloud, cloud.len())
+    assert ok
+    assert entry_never_open(entries[0])
+    assert entries[0].logical == 1_000_000
+    assert entries[0].allocated == 0
+}
+
+test "truncated header rejected" {
+    let buf = build_entry(
+        0u32, [0x61u16], 1u64, 4096u64, 0x20u32, 0u32, 1u64, 0u64, 0i64,
+    )
+    let (entries, ok) = parse_dir_buffer(buf, 40u64)
+    assert !ok
+    assert entries.len() == 0
+}
+
+test "name overrunning buffer rejected" {
+    let buf = build_entry(
+        0u32, [0x61u16, 0x62u16, 0x63u16, 0x64u16],
+        1u64, 4096u64, 0x20u32, 0u32, 1u64, 0u64, 0i64,
+    )
+    // Claim valid ends inside the name.
+    let (entries, ok) = parse_dir_buffer(buf, 92u64)
+    assert !ok
+    assert entries.len() == 0
+}
+
+test "unaligned NextEntryOffset rejected" {
+    let buf = build_entry(
+        90u32, [0x61u16], 1u64, 4096u64, 0x20u32, 0u32, 1u64, 0u64, 0i64,
+    )
+    let padded = pad_to(move buf, 200u64)
+    let (entries, ok) = parse_dir_buffer(padded, padded.len())
+    assert !ok
+    assert entries.len() == 1 // first entry parsed before the bad chain
+}
+
+test "next offset beyond buffer rejected" {
+    let buf = build_entry(
+        4096u32, [0x61u16], 1u64, 4096u64, 0x20u32, 0u32, 1u64, 0u64, 0i64,
+    )
+    let (entries, ok) = parse_dir_buffer(buf, buf.len())
+    assert !ok
+    assert entries.len() == 1
+}
+
+test "valid larger than buffer rejected" {
+    let buf = build_entry(
+        0u32, [0x61u16], 1u64, 4096u64, 0x20u32, 0u32, 1u64, 0u64, 0i64,
+    )
+    let (entries, ok) = parse_dir_buffer(buf, buf.len() + 8)
+    assert !ok
+    assert entries.len() == 0
+}
+
+test "urdu name utf16 round trip" {
+    // "اردو" = U+0627 U+0631 U+062F U+0648
+    let buf = build_entry(
+        0u32, [0x0627u16, 0x0631u16, 0x062Fu16, 0x0648u16],
+        42u64, 4096u64, 0x20u32, 0u32, 11u64, 0u64, 0i64,
+    )
+    let (entries, ok) = parse_dir_buffer(buf, buf.len())
+    assert ok
+    assert entries[0].name_utf16.len() == 4
+    assert entries[0].name_utf16[0] == 0x0627u16
+    assert entries[0].name_utf16[3] == 0x0648u16
+}
