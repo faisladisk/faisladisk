@@ -144,7 +144,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           if ($env:BLOOD_CPU -ne "x86-64") { throw "BLOOD_CPU must be x86-64" }
           New-Item -ItemType Directory -Force ..\dist | Out-Null
-          blood build --release -o "..\dist\faisladisk.exe
+          blood build --release -o "..\dist\faisladisk.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item ..\dist\faisladisk.exe | Select-Object Name, Length
 
