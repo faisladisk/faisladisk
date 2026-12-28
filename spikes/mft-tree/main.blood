@@ -1,0 +1,811 @@
+namespace mfttree
+
+// FaislaDisk Sprint 7 Lane 3 — tree builder from parsed $MFT records.
+// Pure logic, no Fs/FFI: input is the record shape spikes/mft-blood
+// produces (record_number, is_directory, reparse_tag, total_allocated,
+// total_logical, names[] with parent_record + namespace + UTF-16 name),
+// mirrored here as TreeRecord so this spike stays standalone; integration
+// copies this as app/mfttree.blood and adapts MftRecord -> TreeRecord
+// field-for-field (attrs comes from $FILE_NAME file_attributes, which the
+// parser lane still has to surface).
+//
+// What it builds, mirroring app/walk.blood WalkSummary semantics so the
+// MFT engine and the walk engine can be parity-compared field by field:
+// - paths from $FILE_NAME parent refs (iterative chain walk, memoised;
+//   cycles and missing parents counted, never recursed forever)
+// - canonical names only: a DOS-namespace alias is dropped when a
+//   Win32/POSIX name exists in the same parent (same rule as
+//   mft-blood canonical_name_count); "." root name dropped
+// - hardlinks: every canonical name is a link; apparent totals count per
+//   link, unique totals once per record, hardlink_aliases = links -
+//   unique file records (walk parity)
+// - reparse records are leaves: reparse_leaves counts all, symlinks only
+//   the symlink tag, allocated counts (apparent per link / unique per
+//   record), logical does not — same as walk_account_enum_reparse
+// - folder subtree totals (apparent logical, file-link count, allocated
+//   incl. the folder's own index allocation + reparse allocated),
+//   root excluded from top_folders, largest file links sorted size-desc
+// - subtree scans: root_record may be any directory record (e.g. the
+//   record D:\Downloads resolves to); records whose chain reaches the
+//   volume root (5) without passing root_record are outside, counted
+// - NTFS metadata records (< 16, except root 5) excluded + counted:
+//   a walk of C:\ never sees $MFT/$LogFile, so parity excludes them
+// - extension records and not-ok records are skipped + counted; their
+//   allocated must be merged into the base record by the caller
+//   (has_attr_list records counted so integration can warn/fall back)
+//
+// Cost: O(records + links * depth) here (ancestor accumulation per link).
+// Production SoA version should aggregate in reverse-depth order instead;
+// semantics identical, this spike proves the semantics.
+
+pub const NS_POSIX: u32 = 0u32
+pub const NS_WIN32: u32 = 1u32
+pub const NS_DOS: u32 = 2u32
+pub const NS_WIN32_DOS: u32 = 3u32
+
+pub const TAG_SYMLINK: u32 = 0xA000_000Cu32
+pub const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000u32
+pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000u32
+
+pub const VOLUME_ROOT_RECORD: u64 = 5
+
+// Directory resolution states.
+const ST_IN: u64 = 1
+const ST_OUTSIDE: u64 = 2
+const ST_ORPHAN: u64 = 3
+const ST_CYCLE: u64 = 4
+
+pub struct TreeName {
+    pub parent_record: u64
+    pub ns: u32
+    pub name_utf16: Vec<u16>
+}
+
+pub struct TreeRecord {
+    pub record_number: u64
+    pub ok: bool = true
+    pub is_directory: bool = false
+    pub is_extension: bool = false
+    pub has_attr_list: bool = false
+    pub reparse_tag: u32 = 0u32
+    pub attrs: u32 = 0u32
+    pub allocated: u64 = 0
+    pub logical: u64 = 0
+    pub names: Vec<TreeName> = []
+}
+
+pub struct TreeEntry {
+    pub path: str
+    pub size: u64
+    pub allocated: u64 = 0
+    pub reparse_tag: u32 = 0u32
+}
+
+pub struct TreeDirTotal {
+    pub path: str
+    pub size: u64
+    pub files: u64
+    pub allocated: u64 = 0
+}
+
+// WalkSummary-shaped result + MFT diagnostics. allocated_source is the
+// caller's to set ("mft"); elapsed_ms likewise.
+pub struct TreeSummary {
+    pub root: str
+    pub ok: bool
+    pub files: u64 = 0
+    pub unique_files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub skipped: u64 = 0
+    pub zero_byte_files: u64 = 0
+    pub hardlink_aliases: u64 = 0
+    pub apparent_bytes: u64 = 0
+    pub unique_bytes: u64 = 0
+    pub largest: Vec<TreeEntry> = []
+    pub top_folders: Vec<TreeDirTotal> = []
+    pub apparent_allocated: u64 = 0
+    pub unique_allocated: u64 = 0
+    pub dir_allocated: u64 = 0
+    pub reparse_leaves: u64 = 0
+    pub cloud_placeholders: u64 = 0
+    // Diagnostics (not in WalkSummary; integration logs / parity notes).
+    pub orphan_links: u64 = 0
+    pub cycle_links: u64 = 0
+    pub outside_links: u64 = 0
+    pub dos_aliases_dropped: u64 = 0
+    pub system_excluded: u64 = 0
+    pub extension_records: u64 = 0
+    pub attr_list_records: u64 = 0
+    pub duplicate_records: u64 = 0
+    pub nameless_records: u64 = 0
+    pub dir_aliases: u64 = 0
+}
+
+struct Link {
+    rec_idx: u64
+    parent_record: u64
+    name: str
+}
+
+struct Builder {
+    records: Vec<TreeRecord>
+    index: std.Map<u64, u64>
+    links: Vec<Link> = []
+    primary: std.Map<u64, u64>
+    state_by: std.Map<u64, u64>
+    path_by: std.Map<u64, str>
+    root_record: u64
+    root_path: str
+}
+
+fn is_dot(name: [u16]) -> bool {
+    name.len() == 1 && name[0] == 0x2Eu16
+}
+
+fn join_path(parent: str, name: str) -> str {
+    let bytes = std.bytes.of_str(parent)
+    if bytes.len() == 0 {
+        return name.clone()
+    }
+    let last = bytes[bytes.len() - 1]
+    if last == 92 || last == 47 {
+        return "$parent$name"
+    }
+    "$parent\\$name"
+}
+
+// Resolve a directory record to a state (+ memoised path when IN).
+// Iterative parent-chain walk: no recursion, cycle-safe.
+fn resolve_dir(mut b: Builder, start: u64) -> u64 {
+    match b.state_by.get_cloned(start) {
+        .Some(st) => { return st }
+        .None => {}
+    }
+    let chain: Vec<u64> = []
+    let cur = start
+    let result = ST_ORPHAN
+    let base_path = ""
+    let done = false
+    while !done {
+        if cur == b.root_record {
+            result = ST_IN
+            base_path = b.root_path.clone()
+            done = true
+        } else {
+            match b.state_by.get_cloned(cur) {
+                .Some(st) => {
+                    result = st
+                    match b.path_by.get_cloned(cur) {
+                        .Some(p) => { base_path = p }
+                        .None => {}
+                    }
+                    done = true
+                }
+                .None => {
+                    let in_chain = false
+                    for c in chain {
+                        if c == cur { in_chain = true }
+                    }
+                    if in_chain {
+                        result = ST_CYCLE
+                        done = true
+                    } else {
+                        match b.index.get_cloned(cur) {
+                            .None => {
+                                result = ST_ORPHAN
+                                done = true
+                            }
+                            .Some(idx) => {
+                                let rec = b.records[idx]
+                                if !rec.is_directory || rec.reparse_tag != 0u32 {
+                                    // Parent must be a real directory;
+                                    // a reparse parent is never followed.
+                                    result = ST_ORPHAN
+                                    done = true
+                                } else {
+                                    match b.primary.get_cloned(cur) {
+                                        .None => {
+                                            // Nameless dir: the volume root
+                                            // itself means the chain left the
+                                            // requested subtree.
+                                            result = if cur == VOLUME_ROOT_RECORD {
+                                                ST_OUTSIDE
+                                            } else {
+                                                ST_ORPHAN
+                                            }
+                                            done = true
+                                        }
+                                        .Some(link_idx) => {
+                                            chain.push(cur)
+                                            cur = b.links[link_idx].parent_record
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if result == ST_IN {
+        // Unwind: chain[last] hangs directly under base_path.
+        let parent_path = base_path
+        let i = chain.len()
+        while i > 0 {
+            i = i - 1
+            let rec_no = chain[i]
+            match b.primary.get_cloned(rec_no) {
+                .Some(link_idx) => {
+                    let p = join_path(parent_path.clone(), b.links[link_idx].name.clone())
+                    b.path_by.insert(rec_no, p.clone())
+                    b.state_by.insert(rec_no, ST_IN)
+                    parent_path = p
+                }
+                .None => {
+                    b.state_by.insert(rec_no, ST_ORPHAN)
+                }
+            }
+        }
+    } else {
+        for rec_no in chain {
+            b.state_by.insert(rec_no, result)
+        }
+        if chain.len() == 0 {
+            b.state_by.insert(start, result)
+        }
+    }
+    result
+}
+
+// State of a link: resolve its parent directory.
+fn link_state(mut b: Builder, link: Link) -> u64 {
+    if link.parent_record == b.root_record {
+        return ST_IN
+    }
+    resolve_dir(mut b, link.parent_record)
+}
+
+fn link_path(mut b: Builder, link: Link) -> str {
+    if link.parent_record == b.root_record {
+        return join_path(b.root_path.clone(), link.name.clone())
+    }
+    match b.path_by.get_cloned(link.parent_record) {
+        .Some(p) => join_path(p, link.name.clone()),
+        .None => link.name.clone(),
+    }
+}
+
+pub fn build_tree(move records: Vec<TreeRecord>, root_record: u64, root_path: str, top_n: u64) -> TreeSummary {
+    let summary = TreeSummary { root: root_path.clone(), ok: false }
+    let b = Builder {
+        records,
+        index: std.Map.new<u64, u64>(),
+        primary: std.Map.new<u64, u64>(),
+        state_by: std.Map.new<u64, u64>(),
+        path_by: std.Map.new<u64, str>(),
+        root_record,
+        root_path: root_path.clone(),
+    }
+    b.state_by.insert(root_record, ST_IN)
+    b.path_by.insert(root_record, root_path.clone())
+
+    // Pass 1: index usable records, count the rest.
+    let i: u64 = 0
+    while i < b.records.len() {
+        let rec = b.records[i]
+        if !rec.ok {
+            summary.skipped = summary.skipped + 1
+        } else if rec.is_extension {
+            summary.extension_records = summary.extension_records + 1
+            summary.skipped = summary.skipped + 1
+        } else if rec.record_number < 16 && rec.record_number != VOLUME_ROOT_RECORD {
+            summary.system_excluded = summary.system_excluded + 1
+        } else {
+            match b.index.get_cloned(rec.record_number) {
+                .Some(_) => {
+                    summary.duplicate_records = summary.duplicate_records + 1
+                    summary.skipped = summary.skipped + 1
+                }
+                .None => {
+                    b.index.insert(rec.record_number, i)
+                    if rec.has_attr_list {
+                        summary.attr_list_records = summary.attr_list_records + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Root must exist as a real directory record.
+    match b.index.get_cloned(root_record) {
+        .None => { return summary }
+        .Some(root_idx) => {
+            if !b.records[root_idx].is_directory {
+                return summary
+            }
+            summary.ok = true
+            summary.dir_allocated = b.records[root_idx].allocated
+        }
+    }
+
+    // Pass 2: canonical links. DOS alias dropped when a non-DOS name
+    // exists in the same parent; "." dropped (volume-root self name).
+    i = 0
+    while i < b.records.len() {
+        let rec = b.records[i]
+        match b.index.get_cloned(rec.record_number) {
+            .Some(idx) => {
+                if idx == i && rec.record_number != root_record {
+                    let canonical: u64 = 0
+                    let n: u64 = 0
+                    while n < rec.names.len() {
+                        let name = rec.names[n]
+                        if is_dot(name.name_utf16) {
+                            // self-reference, not a link
+                        } else if name.ns == NS_DOS && has_non_dos_sibling(rec, name.parent_record) {
+                            summary.dos_aliases_dropped = summary.dos_aliases_dropped + 1
+                        } else {
+                            canonical = canonical + 1
+                            let link_idx = b.links.len()
+                            b.links.push(Link {
+                                rec_idx: i,
+                                parent_record: name.parent_record,
+                                name: std.utf16.utf16_to_utf8_lossy(name.name_utf16.clone()),
+                            })
+                            if rec.is_directory && rec.reparse_tag == 0u32 {
+                                match b.primary.get_cloned(rec.record_number) {
+                                    .None => { b.primary.insert(rec.record_number, link_idx) }
+                                    .Some(_) => {
+                                        summary.dir_aliases = summary.dir_aliases + 1
+                                    }
+                                }
+                            }
+                        }
+                        n = n + 1
+                    }
+                    if canonical == 0 {
+                        summary.nameless_records = summary.nameless_records + 1
+                    }
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+
+    // Folder aggregation maps (record -> subtree totals), seeded with
+    // each in-tree dir's own index allocation.
+    let folder_size: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let folder_files: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let folder_alloc: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let in_tree_dirs: Vec<u64> = []
+    i = 0
+    while i < b.records.len() {
+        let rec = b.records[i]
+        match b.index.get_cloned(rec.record_number) {
+            .Some(idx) => {
+                if idx == i && rec.is_directory && rec.reparse_tag == 0u32 {
+                    if resolve_dir(mut b, rec.record_number) == ST_IN {
+                        folder_size.insert(rec.record_number, map_or_zero(folder_size, rec.record_number))
+                        folder_files.insert(rec.record_number, map_or_zero(folder_files, rec.record_number))
+                        folder_alloc.insert(rec.record_number,
+                            map_or_zero(folder_alloc, rec.record_number) + rec.allocated)
+                        // Own index allocation also rolls up to ancestors
+                        // (walk_finish: folder allocated includes child dirs).
+                        if rec.record_number != root_record {
+                            match b.primary.get_cloned(rec.record_number) {
+                                .Some(link_idx) => {
+                                    accumulate(mut folder_alloc, mut b,
+                                        b.links[link_idx].parent_record, rec.allocated)
+                                }
+                                .None => {}
+                            }
+                        }
+                        if rec.record_number != root_record {
+                            summary.dirs = summary.dirs + 1
+                            summary.dir_allocated = summary.dir_allocated + rec.allocated
+                            in_tree_dirs.push(rec.record_number)
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+
+    // Pass 3: account every link. Unique totals once per record via a
+    // seen set; apparent totals per link.
+    let seen_unique: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let largest: Vec<TreeEntry> = []
+    for link in b.links {
+        let rec = b.records[link.rec_idx]
+        // Extra links of a real directory are aliases, not re-traversed
+        // (NTFS dirs are single-link outside junctions, which are reparse).
+        if rec.is_directory && rec.reparse_tag == 0u32 {
+            match b.primary.get_cloned(rec.record_number) {
+                .Some(primary_idx) => {
+                    if b.links[primary_idx].parent_record != link.parent_record
+                        || b.links[primary_idx].name != link.name {
+                        continue
+                    }
+                }
+                .None => { continue }
+            }
+        }
+        let st = link_state(mut b, link)
+        if st == ST_OUTSIDE {
+            summary.outside_links = summary.outside_links + 1
+            continue
+        }
+        if st == ST_CYCLE {
+            summary.cycle_links = summary.cycle_links + 1
+            summary.skipped = summary.skipped + 1
+            continue
+        }
+        if st != ST_IN {
+            summary.orphan_links = summary.orphan_links + 1
+            summary.skipped = summary.skipped + 1
+            continue
+        }
+        if rec.is_directory && rec.reparse_tag == 0u32 {
+            continue
+        }
+        let first_for_record = match seen_unique.get_cloned(rec.record_number) {
+            .Some(_) => false,
+            .None => {
+                seen_unique.insert(rec.record_number, 1)
+                true
+            }
+        }
+        if rec.reparse_tag != 0u32 {
+            summary.reparse_leaves = summary.reparse_leaves + 1
+            if rec.reparse_tag == TAG_SYMLINK {
+                summary.symlinks = summary.symlinks + 1
+            }
+            if rec.attrs & (ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0u32 {
+                summary.cloud_placeholders = summary.cloud_placeholders + 1
+            }
+            summary.apparent_allocated = summary.apparent_allocated + rec.allocated
+            if first_for_record {
+                summary.unique_allocated = summary.unique_allocated + rec.allocated
+            }
+            accumulate(mut folder_alloc, mut b, link.parent_record, rec.allocated)
+            continue
+        }
+        // Regular file link.
+        summary.files = summary.files + 1
+        if rec.logical == 0 {
+            summary.zero_byte_files = summary.zero_byte_files + 1
+        }
+        summary.apparent_bytes = summary.apparent_bytes + rec.logical
+        summary.apparent_allocated = summary.apparent_allocated + rec.allocated
+        if first_for_record {
+            summary.unique_files = summary.unique_files + 1
+            summary.unique_bytes = summary.unique_bytes + rec.logical
+            summary.unique_allocated = summary.unique_allocated + rec.allocated
+        } else {
+            summary.hardlink_aliases = summary.hardlink_aliases + 1
+        }
+        largest.push(TreeEntry {
+            path: link_path(mut b, link),
+            size: rec.logical,
+            allocated: rec.allocated,
+        })
+        accumulate_all(mut folder_size, mut folder_files, mut folder_alloc,
+            mut b, link.parent_record, rec.logical, rec.allocated)
+    }
+
+    largest.sort_by { (a: TreeEntry, b2: TreeEntry) -> std.Ordering =>
+        match b2.size.cmp(a.size) {
+            .Equal => a.path.cmp(b2.path),
+            other => other,
+        }
+    }
+    for entry in largest {
+        if summary.largest.len() >= top_n {
+            break
+        }
+        summary.largest.push(entry.clone())
+    }
+
+    let folders: Vec<TreeDirTotal> = []
+    for rec_no in in_tree_dirs {
+        let path = match b.path_by.get_cloned(rec_no) {
+            .Some(p) => p,
+            .None => "",
+        }
+        folders.push(TreeDirTotal {
+            path,
+            size: map_or_zero(folder_size, rec_no),
+            files: map_or_zero(folder_files, rec_no),
+            allocated: map_or_zero(folder_alloc, rec_no),
+        })
+    }
+    folders.sort_by { (a: TreeDirTotal, b2: TreeDirTotal) -> std.Ordering =>
+        match b2.size.cmp(a.size) {
+            .Equal => a.path.cmp(b2.path),
+            other => other,
+        }
+    }
+    for folder in folders {
+        if summary.top_folders.len() >= top_n {
+            break
+        }
+        summary.top_folders.push(folder.clone())
+    }
+    summary
+}
+
+fn has_non_dos_sibling(rec: TreeRecord, parent_record: u64) -> bool {
+    for name in rec.names {
+        if name.ns != NS_DOS && name.parent_record == parent_record && !is_dot(name.name_utf16) {
+            return true
+        }
+    }
+    false
+}
+
+fn map_or_zero(map: std.Map<u64, u64>, key: u64) -> u64 {
+    match map.get_cloned(key) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+// Add allocated up the ancestor chain (reparse leaf).
+fn accumulate(mut folder_alloc: std.Map<u64, u64>, mut b: Builder,
+              start_parent: u64, allocated: u64) {
+    let cur = start_parent
+    let guard: u64 = 0
+    while guard <= b.links.len() + 2 {
+        guard = guard + 1
+        folder_alloc.insert(cur, map_or_zero(folder_alloc, cur) + allocated)
+        if cur == b.root_record {
+            return
+        }
+        match b.primary.get_cloned(cur) {
+            .Some(link_idx) => { cur = b.links[link_idx].parent_record }
+            .None => { return }
+        }
+    }
+}
+
+// Add a file link's size/count/allocated up the ancestor chain.
+fn accumulate_all(mut folder_size: std.Map<u64, u64>,
+                  mut folder_files: std.Map<u64, u64>,
+                  mut folder_alloc: std.Map<u64, u64>,
+                  mut b: Builder, start_parent: u64,
+                  logical: u64, allocated: u64) {
+    let cur = start_parent
+    let guard: u64 = 0
+    while guard <= b.links.len() + 2 {
+        guard = guard + 1
+        folder_size.insert(cur, map_or_zero(folder_size, cur) + logical)
+        folder_files.insert(cur, map_or_zero(folder_files, cur) + 1)
+        folder_alloc.insert(cur, map_or_zero(folder_alloc, cur) + allocated)
+        if cur == b.root_record {
+            return
+        }
+        match b.primary.get_cloned(cur) {
+            .Some(link_idx) => { cur = b.links[link_idx].parent_record }
+            .None => { return }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = build_tree(move sample_records(), VOLUME_ROOT_RECORD, "C:\\", 10)
+    let files = s.files
+    let dirs = s.dirs
+    let bytes = s.unique_bytes
+    try {
+        std.sys.Stdio.write_out("mft-tree spike: files=$files dirs=$dirs unique_bytes=$bytes\n")?
+    } catch { std.sys.IoError { .. } => () }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic records (tests). Name helper: ASCII str -> UTF-16 units.
+// ---------------------------------------------------------------------------
+
+fn u16s(text: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(text)
+}
+
+fn name_in(parent: u64, text: str) -> TreeName {
+    TreeName { parent_record: parent, ns: NS_WIN32, name_utf16: u16s(text) }
+}
+
+fn dir_rec(record: u64, parent: u64, text: str, allocated: u64) -> TreeRecord {
+    TreeRecord {
+        record_number: record, is_directory: true, allocated,
+        names: [name_in(parent, text)],
+    }
+}
+
+fn file_rec(record: u64, parent: u64, text: str, logical: u64, allocated: u64) -> TreeRecord {
+    TreeRecord {
+        record_number: record, logical, allocated,
+        names: [name_in(parent, text)],
+    }
+}
+
+// C:\ (5) +- Users (100) +- Zefi (101) +- big.iso 5000/8192, notes.txt 10/4096
+//         |                +- shared.bin 100/4096 (hardlink, also in Downloads)
+//         +- Downloads (102) +- shared.bin (2nd link), empty.dat 0/0
+//         +- linkdir (103, junction reparse) ; $MFT (0, system)
+fn sample_records() -> Vec<TreeRecord> {
+    let shared = file_rec(202, 101, "shared.bin", 100, 4096)
+    shared.names.push(name_in(102, "shared.bin"))
+    [
+        TreeRecord {
+            record_number: 5, is_directory: true, allocated: 4096,
+            names: [name_in(5, ".")],
+        },
+        TreeRecord { record_number: 0, logical: 999999, names: [name_in(5, "$$MFT")] },
+        dir_rec(100, 5, "Users", 4096),
+        dir_rec(101, 100, "Zefi", 4096),
+        dir_rec(102, 5, "Downloads", 4096),
+        TreeRecord {
+            record_number: 103, is_directory: true, reparse_tag: 0xA000_0003u32,
+            allocated: 0, names: [name_in(5, "linkdir")],
+        },
+        file_rec(200, 101, "big.iso", 5000, 8192),
+        file_rec(201, 101, "notes.txt", 10, 4096),
+        shared,
+        file_rec(203, 102, "empty.dat", 0, 0),
+    ]
+}
+
+test "sample tree totals and paths" {
+    let s = build_tree(move sample_records(), 5, "C:\\", 10)
+    assert s.ok
+    assert s.files == 5
+    assert s.unique_files == 4
+    assert s.hardlink_aliases == 1
+    assert s.dirs == 3
+    assert s.apparent_bytes == 5210
+    assert s.unique_bytes == 5110
+    assert s.apparent_allocated == 8192 + 4096 + 4096 + 4096
+    assert s.unique_allocated == 8192 + 4096 + 4096
+    assert s.zero_byte_files == 1
+    assert s.reparse_leaves == 1
+    assert s.symlinks == 0
+    assert s.system_excluded == 1
+    assert s.dir_allocated == 4096 * 4
+    assert s.largest[0].path == "C:\\Users\\Zefi\\big.iso"
+    assert s.largest[0].size == 5000
+    // Top folder: Users subtree apparent = 5000+10+100.
+    assert s.top_folders[0].path == "C:\\Users"
+    assert s.top_folders[0].size == 5110
+    assert s.top_folders[0].files == 3
+    // Users allocated: own 4096 + Zefi own 4096 + files 8192+4096+4096.
+    assert s.top_folders[0].allocated == 4096 + 4096 + 8192 + 4096 + 4096
+    assert s.top_folders[1].path == "C:\\Users\\Zefi"
+    assert s.top_folders[2].path == "C:\\Downloads"
+    assert s.top_folders[2].size == 100
+    assert s.top_folders[2].files == 2
+}
+
+test "subtree root excludes outside records" {
+    let s = build_tree(move sample_records(), 102, "D:\\Downloads", 10)
+    assert s.ok
+    assert s.files == 2
+    assert s.unique_files == 2
+    assert s.hardlink_aliases == 0
+    assert s.dirs == 0
+    assert s.apparent_bytes == 100
+    assert s.largest[0].path == "D:\\Downloads\\shared.bin"
+    assert s.outside_links > 0
+    assert s.top_folders.len() == 0
+}
+
+test "dos alias dropped, win32 kept" {
+    let rec = file_rec(300, 5, "LongFileName.txt", 42, 4096)
+    rec.names.push(TreeName {
+        parent_record: 5, ns: NS_DOS, name_utf16: u16s("LONGFI~1.TXT"),
+    })
+    let root = TreeRecord { record_number: 5, is_directory: true, names: [name_in(5, ".")] }
+    let s = build_tree(move [root, rec], 5, "C:\\", 10)
+    assert s.files == 1
+    assert s.dos_aliases_dropped == 1
+    assert s.largest[0].path == "C:\\LongFileName.txt"
+}
+
+test "orphan and cycle counted, never hangs" {
+    let root = TreeRecord { record_number: 5, is_directory: true, names: [name_in(5, ".")] }
+    let orphan = file_rec(400, 999, "lost.txt", 10, 4096)
+    // Directory cycle: A parent B, B parent A; file inside A.
+    let a = dir_rec(401, 402, "A", 4096)
+    let bdir = dir_rec(402, 401, "B", 4096)
+    let inside = file_rec(403, 401, "inside.txt", 10, 4096)
+    let s = build_tree(move [root, orphan, a, bdir, inside], 5, "C:\\", 10)
+    assert s.ok
+    assert s.files == 0
+    assert s.orphan_links == 1
+    // A, B and the file inside A: all three links are cycle-tainted.
+    assert s.cycle_links == 3
+    assert s.dirs == 0
+}
+
+test "extension, duplicate, not-ok and nameless counted" {
+    let root = TreeRecord { record_number: 5, is_directory: true, names: [name_in(5, ".")] }
+    let ext = TreeRecord { record_number: 500, is_extension: true, allocated: 8192 }
+    let bad = TreeRecord { record_number: 501, ok: false }
+    let dup1 = file_rec(502, 5, "a.txt", 1, 4096)
+    let dup2 = file_rec(502, 5, "a.txt", 1, 4096)
+    let nameless = TreeRecord { record_number: 503, logical: 7 }
+    let s = build_tree(move [root, ext, bad, dup1, dup2, nameless], 5, "C:\\", 10)
+    assert s.extension_records == 1
+    assert s.duplicate_records == 1
+    assert s.nameless_records == 1
+    assert s.files == 1
+    assert s.skipped == 3
+}
+
+test "reparse symlink and cloud placeholder accounting" {
+    let root = TreeRecord { record_number: 5, is_directory: true, names: [name_in(5, ".")] }
+    let sym = TreeRecord {
+        record_number: 600, reparse_tag: TAG_SYMLINK, allocated: 0,
+        logical: 30, names: [name_in(5, "sym")],
+    }
+    let cloud = TreeRecord {
+        record_number: 601, reparse_tag: 0x9000_001Au32,
+        attrs: ATTR_RECALL_ON_DATA_ACCESS, allocated: 0, logical: 1000000,
+        names: [name_in(5, "cloud.docx")],
+    }
+    let s = build_tree(move [root, sym, cloud], 5, "C:\\", 10)
+    assert s.reparse_leaves == 2
+    assert s.symlinks == 1
+    assert s.cloud_placeholders == 1
+    assert s.files == 0
+    assert s.apparent_bytes == 0
+}
+
+test "urdu name path round trip" {
+    let root = TreeRecord { record_number: 5, is_directory: true, names: [name_in(5, ".")] }
+    let rec = TreeRecord {
+        record_number: 700, logical: 5, allocated: 4096,
+        names: [TreeName {
+            parent_record: 5, ns: NS_WIN32,
+            name_utf16: [0x0627u16, 0x0631u16, 0x062Fu16, 0x0648u16],
+        }],
+    }
+    let s = build_tree(move [root, rec], 5, "C:\\", 10)
+    assert s.files == 1
+    assert s.largest[0].path == "C:\\\u{0627}\u{0631}\u{062F}\u{0648}"
+}
+
+test "scale 100k records totals exact" {
+    let records: Vec<TreeRecord> = [
+        TreeRecord { record_number: 5, is_directory: true, allocated: 4096, names: [name_in(5, ".")] },
+    ]
+    let d: u64 = 0
+    while d < 200 {
+        records.push(dir_rec(1000 + d, 5, "dir$d", 4096))
+        let f: u64 = 0
+        while f < 500 {
+            records.push(file_rec(100000 + d * 500 + f, 1000 + d, "f$f.bin", 100, 4096))
+            f = f + 1
+        }
+        d = d + 1
+    }
+    let s = build_tree(move records, 5, "C:\\", 10)
+    assert s.ok
+    assert s.files == 100000
+    assert s.unique_files == 100000
+    assert s.dirs == 200
+    assert s.unique_bytes == 10000000
+    assert s.top_folders[0].size == 50000
+    assert s.top_folders[0].files == 500
+}
+
+test "missing root is not ok" {
+    let s = build_tree(move [file_rec(800, 5, "x.txt", 1, 4096)], 5, "C:\\", 10)
+    assert !s.ok
+    assert s.files == 0
+}

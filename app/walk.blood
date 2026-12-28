@@ -72,6 +72,18 @@ pub struct WalkSummary {
     pub search_matched_bytes: u64 = 0
     pub search_excluded: u64 = 0
     pub search_hits: Vec<WalkEntry> = []
+    // Sprint 7: entries that were search candidates (passed pattern,
+    // min-size and excludes) but whose age is unknown (-1) while an
+    // --older-than filter was active, so the filter silently dropped
+    // them. Render prints search.age_unknown only when this is > 0.
+    // Fs-path files always have unknown age (see walk_account_file),
+    // so on Linux / enum-fallback dirs this counts every candidate.
+    pub search_age_unknown: u64 = 0
+    // Engine truth (Sprint 7): walk summaries keep standard/walk/false;
+    // only a proven MFT stream may set fast/mft/true (main.blood).
+    pub mode: str = "standard"
+    pub engine: str = "walk"
+    pub elevated: bool = false
 }
 
 // Internal scan state; not part of the public API.
@@ -107,6 +119,12 @@ struct WalkState {
     type_index: std.Map<str, u64> = std.Map.new<str, u64>()
     search_spec: SearchSpec = SearchSpec {}
     search_state: SearchState = SearchState {}
+    search_age_unknown: u64 = 0
+    // "Now" as FILETIME, read once per scan in walk_scan_prog_search
+    // (std.sys.Clock.wall) and threaded to workers via WalkBucket:
+    // one clock read, one consistent age boundary, no per-file
+    // syscall. 0 = no trustworthy reading -> every age unknown.
+    now_filetime: i64 = 0
 }
 
 // First occurrence of a multi-link file in one partial; merge uses these
@@ -145,6 +163,7 @@ struct WalkBucket {
     dirs: Vec<WalkPending>
     collect_types: bool = false
     search_spec: SearchSpec = SearchSpec {}
+    now_filetime: i64 = 0
 }
 
 
@@ -199,12 +218,12 @@ fn walk_effective_top(top_n: u64) -> u64 {
 }
 
 // Bounded top-N: never retain every file (memory budget, ARCHITECTURE §5).
-fn walk_consider_largest(mut w: WalkState, move path: str, size: u64, allocated: u64) {
+fn walk_consider_largest(mut w: WalkState, move path: str, size: u64, allocated: u64, age_days: i64) {
     if w.top_n == 0 {
         return
     }
     if w.largest.len() < w.top_n {
-        w.largest.push(WalkEntry { path, size, allocated })
+        w.largest.push(WalkEntry { path, size, allocated, age_days })
         return
     }
     let min_i: u64 = 0
@@ -216,7 +235,7 @@ fn walk_consider_largest(mut w: WalkState, move path: str, size: u64, allocated:
         i = i + 1
     }
     if size > w.largest[min_i].size {
-        w.largest[min_i] = WalkEntry { path, size, allocated }
+        w.largest[min_i] = WalkEntry { path, size, allocated, age_days }
     }
 }
 
@@ -224,6 +243,28 @@ fn walk_file_id_key(st: std.sys.Stat) -> Option<str> {
     match st.file_id() {
         .Some(id) => .Some("${id.dev}:${id.low}:${id.high}"),
         .None => .None,
+    }
+}
+
+// Count a search candidate dropped only because its age is unknown
+// while --older-than is active (spike semantics: pattern/min-size/
+// excludes already pass; unknown is not old, so search_consider
+// rejects it). Cheap gates first: on the enum path age is almost
+// always known, so the extra glob runs only for unknown-age files.
+fn walk_note_search_age_unknown(mut w: WalkState, path: str, size: u64, age_days: i64) {
+    if age_days >= 0 || w.search_spec.pattern.len() == 0 || w.search_spec.older_than_days < 0 {
+        return
+    }
+    if size < w.search_spec.min_size {
+        return
+    }
+    for ex in w.search_spec.excludes {
+        if search_path_matches(ex.clone(), path.clone()) {
+            return
+        }
+    }
+    if search_path_matches(w.search_spec.pattern.clone(), path) {
+        w.search_age_unknown = w.search_age_unknown + 1
     }
 }
 
@@ -259,10 +300,14 @@ fn walk_account_file(mut w: WalkState, path: str, st: std.sys.Stat) {
     if w.collect_types {
         walk_type_add_n(mut w, walk_ext_of_name(path.clone()), 1, st.len)
     }
+    // Fs path: age stays -1 unknown this sprint (no Stat.modified
+    // conversion yet), so --older-than cannot match here and every
+    // candidate is counted in search_age_unknown for the honest note.
+    walk_note_search_age_unknown(mut w, path.clone(), st.len, -1)
     if w.search_spec.pattern.len() > 0 {
         search_consider(mut w.search_state, w.search_spec.clone(), SearchHit { path: path.clone(), size: st.len })
     }
-    walk_consider_largest(mut w, move path.clone(), st.len, 0)
+    walk_consider_largest(mut w, move path.clone(), st.len, 0, -1)
 }
 
 fn walk_join_path(dir: str, name: str) -> str {
@@ -302,10 +347,14 @@ fn walk_account_enum_file(mut w: WalkState, path: str, e: WinffiDirEntry) -> u64
     if w.collect_types {
         walk_type_add_n(mut w, walk_ext_of_name(path.clone()), 1, e.logical)
     }
+    // Sprint 7: real age from LastWriteTime vs the scan's single
+    // now_filetime (-1 unknown, 0 future -- winffi_age_days).
+    let age_days = winffi_age_days(e.write_filetime, w.now_filetime)
+    walk_note_search_age_unknown(mut w, path.clone(), e.logical, age_days)
     if w.search_spec.pattern.len() > 0 {
-        search_consider(mut w.search_state, w.search_spec.clone(), SearchHit { path: path.clone(), size: e.logical, allocated: e.allocated })
+        search_consider(mut w.search_state, w.search_spec.clone(), SearchHit { path: path.clone(), size: e.logical, allocated: e.allocated, age_days })
     }
-    walk_consider_largest(mut w, move path.clone(), e.logical, e.allocated)
+    walk_consider_largest(mut w, move path.clone(), e.logical, e.allocated, age_days)
     e.allocated
 }
 
@@ -590,7 +639,7 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool, own_allocated: u64
 
 // One worker: scan its bucket of frontier dirs into a fresh WalkState.
 fn walk_scan_bucket(bucket: WalkBucket) -> WalkState needs { std.sys.Fs, Kernel32 } {
-    let w = WalkState { top_n: bucket.top_n, collect_types: bucket.collect_types, search_spec: bucket.search_spec.clone() }
+    let w = WalkState { top_n: bucket.top_n, collect_types: bucket.collect_types, search_spec: bucket.search_spec.clone(), now_filetime: bucket.now_filetime }
     for d in bucket.dirs {
         let _ = walk_scan_dir(mut w, d.path.clone(), false, d.own_allocated)
     }
@@ -624,6 +673,7 @@ fn walk_merge_into(mut total: WalkState, move part: WalkState, mut global_multi:
     for ty in part.types {
         walk_type_add_n(mut total, ty.ext.clone(), ty.files, ty.bytes)
     }
+    total.search_age_unknown = total.search_age_unknown + part.search_age_unknown
     if total.search_spec.pattern.len() > 0 {
         total.search_state = search_merge(mut total.search_state, part.search_state.clone(), total.search_spec.clone())
     }
@@ -637,7 +687,7 @@ fn walk_merge_into(mut total: WalkState, move part: WalkState, mut global_multi:
         }
     }
     for f in part.largest {
-        walk_consider_largest(mut total, move f.path.clone(), f.size, f.allocated)
+        walk_consider_largest(mut total, move f.path.clone(), f.size, f.allocated, f.age_days)
     }
     for d in part.dir_totals {
         total.dir_totals.push(WalkDirTotal { path: d.path.clone(), size: d.size, files: d.files, allocated: d.allocated })
@@ -751,6 +801,7 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
         search_matched_bytes: w.search_state.matched_bytes,
         search_excluded: w.search_state.excluded,
         search_hits,
+        search_age_unknown: w.search_age_unknown,
     }
 }
 
@@ -772,7 +823,9 @@ pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Prog
 
 pub fn walk_scan_prog_search(root: str, top_n: u64, collect_types: bool, search_spec: SearchSpec, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, Kernel32 } {
     let timer = std.time.Timer.start()
-    let w = WalkState { top_n: walk_effective_top(top_n), collect_types, search_spec: search_spec.clone() }
+    // One clock read per scan; workers inherit it via WalkBucket.
+    let now_filetime = winffi_filetime_from_unix_ns(std.sys.Clock.wall().ns)
+    let w = WalkState { top_n: walk_effective_top(top_n), collect_types, search_spec: search_spec.clone(), now_filetime }
     let st = try { std.sys.Fs.stat(root)? } catch {
         std.sys.IoError { .. } => {
             return walk_finish(move w, root.clone(), false, timer.elapsed_ms())
@@ -814,10 +867,10 @@ pub fn walk_scan_prog_search(root: str, top_n: u64, collect_types: bool, search_
                 while start < pending.len() {
                     let end = if start + 16 < pending.len() { start + 16 } else { pending.len() }
                     let buckets: Vec<WalkBucket> = [
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone(), now_filetime: w.now_filetime },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone(), now_filetime: w.now_filetime },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone(), now_filetime: w.now_filetime },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone(), now_filetime: w.now_filetime },
                     ]
                     let bi: u64 = 0
                     let di = start
@@ -869,10 +922,10 @@ test "walk effective top caps at 1000" {
 
 test "walk consider largest is bounded and keeps biggest" {
     let w = WalkState { top_n: 2 }
-    walk_consider_largest(mut w, "a", 10, 0)
-    walk_consider_largest(mut w, "b", 30, 0)
-    walk_consider_largest(mut w, "c", 20, 0)
-    walk_consider_largest(mut w, "d", 5, 0)
+    walk_consider_largest(mut w, "a", 10, 0, -1)
+    walk_consider_largest(mut w, "b", 30, 0, -1)
+    walk_consider_largest(mut w, "c", 20, 0, -1)
+    walk_consider_largest(mut w, "d", 5, 0, -1)
     assert w.largest.len() == 2
     let total = w.largest[0].size + w.largest[1].size
     assert total == 50
@@ -880,7 +933,7 @@ test "walk consider largest is bounded and keeps biggest" {
 
 test "walk consider largest with top 0 retains nothing" {
     let w = WalkState { top_n: 0 }
-    walk_consider_largest(mut w, "a", 10, 0)
+    walk_consider_largest(mut w, "a", 10, 0, -1)
     assert w.largest.len() == 0
 }
 
@@ -980,4 +1033,99 @@ test "walk finish fallback downgrades allocated to unknown zero" {
     assert s.largest[0].allocated == 0
     assert s.top_folders[0].allocated == 0
     assert s.unique_bytes == 100
+}
+
+test "walk enum age feeds search older-than and largest" {
+    // now = 2026-12-29 FILETIME (spike anchor); exact-90d file matches.
+    let now: i64 = 134_429_760_000_000_000i64
+    let w = WalkState {
+        top_n: 10, now_filetime: now,
+        search_spec: SearchSpec { pattern: "*.iso", older_than_days: 90, top_n: 10 },
+    }
+    let old = WinffiDirEntry {
+        name_utf16: [0x61u16], logical: 100, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32, file_id_lo: 1, file_id_hi: 0,
+        write_filetime: now - 90 * WINFFI_TICKS_PER_DAY,
+    }
+    let young = WinffiDirEntry {
+        name_utf16: [0x62u16], logical: 200, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32, file_id_lo: 2, file_id_hi: 0,
+        write_filetime: now - 10 * WINFFI_TICKS_PER_DAY,
+    }
+    let future = WinffiDirEntry {
+        name_utf16: [0x63u16], logical: 300, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32, file_id_lo: 3, file_id_hi: 0,
+        write_filetime: now + 5 * WINFFI_TICKS_PER_DAY,
+    }
+    let _ = walk_account_enum_file(mut w, "/x/old.iso", old)
+    let _ = walk_account_enum_file(mut w, "/x/young.iso", young)
+    let _ = walk_account_enum_file(mut w, "/x/future.iso", future)
+    assert w.search_state.matched == 1
+    assert w.search_state.hits[0].path == "/x/old.iso"
+    assert w.search_state.hits[0].age_days == 90
+    // Future is known-not-old (0), not unknown: no unknown candidates.
+    assert w.search_age_unknown == 0
+    // Largest carries real ages too (sorted only in walk_finish).
+    assert w.largest[0].age_days == 90
+    assert w.largest[2].age_days == 0
+}
+
+test "walk search age unknown counts candidates only" {
+    let now: i64 = 134_429_760_000_000_000i64
+    let w = WalkState {
+        top_n: 10, now_filetime: now,
+        search_spec: SearchSpec {
+            pattern: "*.iso", min_size: 50, older_than_days: 90, top_n: 10,
+            excludes: ["*skip*"],
+        },
+    }
+    let unset = WinffiDirEntry {
+        name_utf16: [0x61u16], logical: 100, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32, file_id_lo: 1, file_id_hi: 0,
+        write_filetime: 0i64,
+    }
+    // Candidate: pattern+size pass, age unknown -> counted, not matched.
+    let _ = walk_account_enum_file(mut w, "/x/a.iso", unset)
+    // Non-candidates with unknown age must not count.
+    let small = WinffiDirEntry {
+        name_utf16: [0x62u16], logical: 10, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32, file_id_lo: 2, file_id_hi: 0,
+        write_filetime: 0i64,
+    }
+    let _ = walk_account_enum_file(mut w, "/x/small.iso", small)
+    let txt = WinffiDirEntry {
+        name_utf16: [0x63u16], logical: 100, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32, file_id_lo: 3, file_id_hi: 0,
+        write_filetime: -42i64,
+    }
+    let _ = walk_account_enum_file(mut w, "/x/c.txt", txt)
+    let skipped = WinffiDirEntry {
+        name_utf16: [0x64u16], logical: 100, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32, file_id_lo: 4, file_id_hi: 0,
+        write_filetime: 0i64,
+    }
+    let _ = walk_account_enum_file(mut w, "/x/skip.iso", skipped)
+    assert w.search_state.matched == 0
+    assert w.search_age_unknown == 1
+    assert w.largest[0].age_days == -1
+}
+
+test "walk search age unknown inactive without older-than and merges" {
+    // No older-than filter: unknown age is not a dropped candidate.
+    let w = WalkState {
+        top_n: 10,
+        search_spec: SearchSpec { pattern: "*.iso", top_n: 10 },
+    }
+    walk_note_search_age_unknown(mut w, "/x/a.iso", 100, -1)
+    assert w.search_age_unknown == 0
+    // Merge is additive (parallel partials).
+    let total = WalkState { top_n: 10 }
+    total.search_age_unknown = 2
+    let part = WalkState { top_n: 10 }
+    part.search_age_unknown = 3
+    let seen: std.Set<str> = std.Set.new<str>()
+    walk_merge_into(mut total, move part, mut seen)
+    assert total.search_age_unknown == 5
+    let s = walk_finish(move total, "/x", true, 1)
+    assert s.search_age_unknown == 5
 }

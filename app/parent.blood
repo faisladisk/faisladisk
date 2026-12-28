@@ -1,0 +1,1415 @@
+namespace faisladisk
+
+// FaislaDisk Sprint 7 integration Lane C — parent (unelevated) side of
+// the elevated MFT helper channel (docs/MFT_HELPER.md §2, ADR-005).
+// Merged from spikes/mft-live/parent.blood (session machine, plan,
+// validation) plus the live executor that spike left open: volume GUID
+// lookup, pipe create, runas launch, PID + HELLO-nonce authentication,
+// bounded overlapped read loop feeding app/wire.blood's FrameStream,
+// MFT chunk collection. C side is app/helper_shim.c (merged
+// spikes/mft-live/parent_shim.c + spikes/mft-helper/helper_shim.c).
+//
+// STATUS: pure logic tested on Linux; every Win32 call is
+// std.os.windows()-guarded and UNCOMPILED-ON-WINDOWS until windows-2022
+// CI + the N4200 admin run prove it. Off-Windows parent_try_fast()
+// returns error.fast_unavailable immediately, before any FFI call.
+//
+// Wire protocol is app/wire.blood (Lane B, wire_ prefix): frame
+// constants, WireFrameStream reassembly, wire_validate_hello,
+// wire_parse_volume_info, wire_rd_u32_le/wire_rd_u64_le. One shared
+// definition serves parent and helper; nothing is duplicated here.
+//
+// Parent sequence, exactly once per parent_try_fast() call, no retry:
+//   1. Volume GUID for scan_path (GetVolumePathNameW +
+//      GetVolumeNameForVolumeMountPointW), 128-bit nonce
+//      (BCryptGenRandom), exe path from GetModuleFileNameW (never
+//      argv[0]). Any failure => labelled fallback, nothing launched.
+//   2. Pipe FIRST, before elevation: helper_shim.c builds the per-user
+//      DACL (SDDL "D:P(A;;GA;;;OW)", owner only) inside the only
+//      pipe-creation entry point and calls CreateNamedPipeW(INBOUND |
+//      FIRST_PIPE_INSTANCE | OVERLAPPED, max_instances = 1).
+//      Squat-proof, one client ever, no parent->helper data channel.
+//   3. Launch same exe "--elevated-helper ..." via shim
+//      ShellExecuteExW("runas"). UAC decline (1223) =>
+//      error.fast_declined, no retry, no nag.
+//   4. Bounded overlapped connect (shim owns OVERLAPPED + event; see
+//      helper_shim.c). Authenticate before trusting a byte:
+//      GetNamedPipeClientProcessId == launched PID AND first frame
+//      HELLO echoes nonce + protocol version + same PID. Nonce alone
+//      is not auth (command lines are same-user visible); PID alone
+//      is not auth (PID reuse); together they bind client to helper.
+//   5. Bounded overlapped reads feeding wire_frame_stream_feed();
+//      watchdog = 30 s connect, 30 s without a *complete* frame
+//      (partial-byte trickle does not extend the deadline). Each read
+//      is issued with only the remaining watchdog budget, so the
+//      parent never blocks unboundedly on a process it cannot kill.
+//      There is no mid-wait cancel: the ParentOutcome API carries no
+//      cancel token; closing the pipe after a watchdog fire is the
+//      helper's stop signal (its next WriteFile breaks).
+//   6. VOLUME_INFO geometry re-validated parent-side; MFT chunks must
+//      be record-aligned with first_record continuity; END totals
+//      must match geometry + records received. Any failure discards
+//      all partial chunks — never a silently partial "fast" result.
+
+// --- Win32 constants (re-verify against SDK headers in CI) ------------------
+pub const PARENT_PIPE_ACCESS_INBOUND: u32 = 0x0000_0001u32
+pub const PARENT_FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000u32
+pub const PARENT_FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+pub const PARENT_PIPE_TYPE_BYTE: u32 = 0u32
+pub const PARENT_PIPE_READMODE_BYTE: u32 = 0u32
+pub const PARENT_PIPE_WAIT: u32 = 0u32
+pub const PARENT_ERROR_PIPE_CONNECTED: u32 = 535u32
+pub const PARENT_ERROR_BROKEN_PIPE: u32 = 109u32
+pub const PARENT_ERROR_CANCELLED: u32 = 1223u32 // UAC declined
+pub const PARENT_ERROR_ACCESS_DENIED: u32 = 5u32
+pub const PARENT_BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002u32
+pub const PARENT_INVALID_HANDLE_RAW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Pipe sizing: inbound only, so out_buffer is 0. in_buffer 1 MiB is the
+// backpressure knob — helper writes <=1 MiB per WriteFile and blocks on
+// a full pipe while the parent collects 4 MiB chunks (docs §2 step 5).
+pub const PARENT_PIPE_IN_BUFFER: u32 = 1_048_576u32
+pub const PARENT_PIPE_OUT_BUFFER: u32 = 0u32
+pub const PARENT_PIPE_MAX_INSTANCES: u32 = 1u32 // one client ever
+pub const PARENT_READ_BUFFER_BYTES: u64 = 262_144 // 256 KiB per read
+
+// Timing: ShellExecuteEx returns only after UAC consent, so the connect
+// clock starts with the helper already starting; 30 s covers AV-scan
+// delay on a low-spec PC without hanging the scan. Streaming watchdog
+// 30 s without a complete frame (docs §6).
+pub const PARENT_CONNECT_TIMEOUT_MS: u64 = 30_000
+pub const PARENT_FRAME_TIMEOUT_MS: u64 = 30_000
+
+// VOLUME_INFO payload layout: app/wire.blood WireVolumeInfo (60 B).
+
+@repr(transparent)
+pub struct ParentHandle {
+    priv raw: u64
+}
+
+pub fn parent_handle_is_invalid(h: ParentHandle) -> bool {
+    h.raw == PARENT_INVALID_HANDLE_RAW
+}
+
+// Parent audit surface: volume lookup, identify/disconnect/close the
+// pipe, module path, RNG, monotonic clock. Connect + read are bounded
+// overlapped operations in the shim (OVERLAPPED is a struct Blood
+// 0.0.25 cannot build); the shim calls ConnectNamedPipe / ReadFile /
+// CreateEventW / WaitForSingleObject / GetOverlappedResult /
+// CancelIoEx internally and drains cancellation before returning, so
+// no buffer is ever touched after a shim call returns. No
+// write-to-disk, delete, lock, or terminate symbol exists anywhere —
+// cancellation is closing the pipe, by design. NOT shareable: one
+// parent thread owns the session; chunk payloads, never the handle,
+// cross to parser workers. Kernel32 (app/winffi.blood) is NOT
+// redeclared here; CloseHandle/GetLastError/GetTickCount64 appear in
+// both services but are single symbols in package.blood's list.
+extern service ParentKernel32 {
+    fn get_volume_path_name_w(
+        @ptr path: [u16],
+        @ptr mut buf: [u16],
+        size: u32,
+    ) -> i32 = "GetVolumePathNameW"
+    fn get_volume_name_for_volume_mount_point_w(
+        @ptr mount_point: [u16],
+        @ptr mut buf: [u16],
+        size: u32,
+    ) -> i32 = "GetVolumeNameForVolumeMountPointW"
+    fn get_named_pipe_client_process_id(h: ParentHandle, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId"
+    fn disconnect_named_pipe(h: ParentHandle) -> i32 = "DisconnectNamedPipe"
+    fn close_handle(h: ParentHandle) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn get_module_file_name_w(
+        module: Option<ParentHandle>,
+        @ptr mut buf: [u16],
+        size: u32,
+    ) -> u32 = "GetModuleFileNameW"
+    fn bcrypt_gen_random(
+        algorithm: Option<std.ffi.Ptr<u8>>,
+        @ptr mut buf: [u8],
+        bytes: u32,
+        flags: u32,
+    ) -> i32 = "BCryptGenRandom"
+}
+
+// C shim (app/helper_shim.c): structs Blood cannot fill —
+// SECURITY_ATTRIBUTES + SDDL DACL for pipe creation (DACL built
+// inside, never NULL at a call site), SHELLEXECUTEINFOW for elevation,
+// OVERLAPPED + event for bounded connect/read. pipe_connect/read
+// return 1 = completed, 0 = watchdog timeout (operation cancelled and
+// drained before return), -1 = failure with win32_error set
+// (ERROR_BROKEN_PIPE = helper closed / EOF).
+extern service ParentShim {
+    fn create_parent_pipe(
+        @ptr name: [u16],
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buffer: u32,
+        in_buffer: u32,
+        mut pipe_handle: u64,
+        mut win32_error: u32,
+    ) -> i32 = "fd_create_parent_pipe"
+
+    fn shell_execute_runas(
+        @ptr file: [u16],
+        @ptr parameters: [u16],
+        mut helper_pid: u32,
+        mut win32_error: u32,
+    ) -> i32 = "fd_shell_execute_runas"
+
+    fn pipe_connect_overlapped(
+        pipe_handle: u64,
+        timeout_ms: u32,
+        mut win32_error: u32,
+    ) -> i32 = "fd_pipe_connect_overlapped"
+
+    fn pipe_read_overlapped(
+        pipe_handle: u64,
+        @ptr mut buf: [u8],
+        bytes_to_read: u32,
+        timeout_ms: u32,
+        mut bytes_read: u32,
+        mut win32_error: u32,
+    ) -> i32 = "fd_pipe_read_overlapped"
+}
+
+// --- public outcome ----------------------------------------------------------
+
+// ok = true only after END totals cross-checked; reason_key is "" then.
+// Every failure: ok = false, reason_key one of error.fast_declined /
+// error.fast_needs_admin / error.fast_not_ntfs / error.fast_unavailable,
+// chunks empty (partial MFT data discarded), sizes 0. chunks are raw
+// record bytes per FRAME_MFT_CHUNK (8-byte first_record prefix stripped
+// and continuity-checked), in record order.
+pub struct ParentOutcome {
+    pub ok: bool
+    pub reason_key: str
+    pub chunks: Vec<Vec<u8>>
+    pub record_size: u64
+    pub total_records: u64
+}
+
+priv fn parent_fail(reason_key: str) -> ParentOutcome {
+    ParentOutcome {
+        ok: false,
+        reason_key: reason_key.clone(),
+        chunks: [],
+        record_size: 0,
+        total_records: 0,
+    }
+}
+
+// --- pure helpers: nonce / GUID / exe path / parameters ---------------------
+
+pub fn parent_hex_value(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None // uppercase rejected: one canonical spelling, no ambiguity
+}
+
+// "\\?\Volume{<guid>}\" (GetVolumeNameForVolumeMountPointW output,
+// trailing backslash optional) -> bare lowercase GUID. Windows does
+// not guarantee hex case, so A-F is folded before validation; any
+// other shape is refused rather than guessed at.
+pub fn parent_volume_guid_from_name(s: str) -> Option<str> {
+    if !s.starts_with("\\\\?\\Volume{") { return .None }
+    if s.len() != 48 && s.len() != 49 { return .None }
+    if s.len() == 49 && !s.ends_with("}\\") { return .None }
+    if s.len() == 48 && !s.ends_with("}") { return .None }
+    let b = std.bytes.of_str(s)
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 11 // first GUID char, after \\?\Volume{
+    while i < 47 {
+        let c = b[i]
+        if c == 45u8 {
+            out.push("-")
+        } else {
+            let lower = if c >= 65u8 && c <= 70u8 { c + 32u8 } else { c }
+            match parent_hex_value(lower) {
+                .Some(v) => out.push(digits[v.to_u64()..v.to_u64() + 1])
+                .None => return .None
+            }
+        }
+        i = i + 1
+    }
+    if !wire_valid_volume_guid(out.clone()) { return .None }
+    .Some(out)
+}
+
+// RNG failure sentinel guard: a zeroed or single-byte-repeated buffer
+// means BCryptGenRandom did not fill it — never launch with a
+// guessable pipe name. (Real 128-bit random colliding with these
+// shapes is negligible; rejecting costs one walk fallback.)
+pub fn parent_nonce_plausible(nonce: [u8]) -> bool {
+    if nonce.len() != 16 { return false }
+    let i: u64 = 1
+    while i < 16 {
+        if nonce[i] != nonce[0] { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Exe path from GetModuleFileNameW: absolute drive path, .exe suffix,
+// no quote (lpFile is not a command line, spaces are fine; a quote
+// would mean something is deeply wrong). argv[0] is never acceptable.
+// UNC / \\?\ exe paths are refused: fast mode falls back to walk
+// rather than elevate from a network/device path.
+pub fn parent_valid_exe_path(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() < 7 { return false } // shortest: C:\a.exe
+    let drive = b[0]
+    if !((drive >= 65u8 && drive <= 90u8) || (drive >= 97u8 && drive <= 122u8)) {
+        return false
+    }
+    if b[1] != 58u8 || b[2] != 92u8 { return false } // ":\"
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 34u8 { return false } // '"'
+        i = i + 1
+    }
+    let n = b.len()
+    (b[n - 4] == 46u8) // '.'
+        && (b[n - 3] == 101u8 || b[n - 3] == 69u8) // e/E
+        && (b[n - 2] == 120u8 || b[n - 2] == 88u8) // x/X
+        && (b[n - 1] == 101u8 || b[n - 1] == 69u8) // e/E
+}
+
+pub struct ParentPlan {
+    pub pipe_name: str
+    pub parameters: str
+    pub nonce_hex: str
+    pub open_mode: u32
+    pub pipe_mode: u32
+    pub max_instances: u32
+    pub out_buffer: u32
+    pub in_buffer: u32
+}
+
+// Build everything the launch needs from validated parts only. The
+// parameter string contains no user text (pipe = prefix+hex, GUID,
+// hex nonce), so no quoting surface exists.
+pub fn parent_plan(nonce: [u8], volume_guid: str) -> Option<ParentPlan> {
+    if !parent_nonce_plausible(nonce) { return .None }
+    if !wire_valid_volume_guid(volume_guid.clone()) { return .None }
+    match wire_nonce_to_hex(nonce) {
+        .Some(hex) => {
+            let pipe_name = "${WIRE_PIPE_PREFIX}${hex}"
+            let parameters = match wire_helper_parameters(
+                pipe_name.clone(),
+                volume_guid,
+                hex.clone(),
+            ) {
+                .Some(p) => p
+                .None => return .None
+            }
+            .Some(ParentPlan {
+                pipe_name: pipe_name.clone(),
+                parameters: parameters,
+                nonce_hex: hex,
+                open_mode: PARENT_PIPE_ACCESS_INBOUND
+                    | PARENT_FILE_FLAG_FIRST_PIPE_INSTANCE
+                    | PARENT_FILE_FLAG_OVERLAPPED,
+                pipe_mode: PARENT_PIPE_TYPE_BYTE
+                    | PARENT_PIPE_READMODE_BYTE
+                    | PARENT_PIPE_WAIT,
+                max_instances: PARENT_PIPE_MAX_INSTANCES,
+                out_buffer: PARENT_PIPE_OUT_BUFFER,
+                in_buffer: PARENT_PIPE_IN_BUFFER,
+            })
+        }
+        .None => .None
+    }
+}
+
+// Remaining watchdog budget in ms. Clock anomaly (now < reference)
+// returns the full budget — the watchdog never fires early; elapsed
+// at/past budget returns 0 and the caller fails the session.
+pub fn parent_remaining_ms(reference_ms: u64, budget_ms: u64, now_ms: u64) -> u32 {
+    if now_ms < reference_ms { return budget_ms.to_u32() }
+    let elapsed = now_ms - reference_ms
+    if elapsed >= budget_ms { return 0u32 }
+    (budget_ms - elapsed).to_u32()
+}
+
+// VOLUME_INFO payload -> (record_size, total_records), re-validated
+// parent-side with the helper's geometry rules: a lying or corrupted
+// geometry must not size the chunk accounting.
+pub fn parent_parse_volume_info(payload: [u8]) -> Option<(u64, u64)> {
+    let info = match wire_parse_volume_info(payload) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let total_clusters = info.total_clusters
+    let bytes_per_sector = info.bytes_per_sector
+    let bytes_per_cluster = info.bytes_per_cluster
+    let record_size = info.bytes_per_file_record.to_u64()
+    let mft_valid = info.mft_valid_data_length
+    let mft_start_lcn = info.mft_start_lcn
+    let record_count = info.mft_record_count
+    if bytes_per_sector != 512u32 && bytes_per_sector != 4096u32 {
+        return .None
+    }
+    if bytes_per_cluster == 0u32 || bytes_per_cluster > 2_097_152u32 {
+        return .None
+    }
+    if record_size != 1024 && record_size != 4096 { return .None }
+    if total_clusters == 0 || mft_valid == 0 || record_count == 0 {
+        return .None
+    }
+    if mft_start_lcn >= total_clusters { return .None }
+    // Torn tail record is never streamed: count is floor(valid/size).
+    if mft_valid / record_size != record_count { return .None }
+    .Some((record_size, record_count))
+}
+
+// MFT_CHUNK payload -> raw record bytes. first_record must continue
+// exactly where the previous chunk ended and the body must be a whole
+// number of records; anything else is a protocol failure, never a
+// gap silently stitched over.
+pub fn parent_chunk_records(
+    payload: [u8],
+    record_size: u64,
+    expected_first_record: u64,
+) -> Option<Vec<u8>> {
+    if record_size == 0 || payload.len() <= 8 { return .None }
+    if wire_rd_u64_le(payload, 0) != expected_first_record { return .None }
+    let body = payload.len() - 8
+    if body % record_size != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 8
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1
+    }
+    .Some(out)
+}
+
+// --- session state machine (pure) --------------------------------------------
+//
+// States advance only through the outcome functions below; every
+// failure lands in PARENT_STATE_FALLBACK with a reason + locale key.
+// The executor is thin: perform the call, feed the outcome, obey the
+// state. Terminal states are sticky — late outcomes cannot resurrect
+// a fallen-back or completed session.
+
+pub const PARENT_STATE_IDLE: u32 = 0u32
+pub const PARENT_STATE_PIPE_CREATED: u32 = 1u32
+pub const PARENT_STATE_AWAITING_CONNECT: u32 = 2u32
+pub const PARENT_STATE_AUTHENTICATING: u32 = 3u32 // HELLO not yet ok
+pub const PARENT_STATE_STREAMING: u32 = 4u32
+pub const PARENT_STATE_DONE: u32 = 5u32
+pub const PARENT_STATE_FALLBACK: u32 = 6u32
+
+pub const PARENT_REASON_NONE: u32 = 0u32
+pub const PARENT_REASON_UAC_DECLINED: u32 = 1u32
+pub const PARENT_REASON_LAUNCH_FAILED: u32 = 2u32
+pub const PARENT_REASON_PIPE_CREATE_FAILED: u32 = 3u32
+pub const PARENT_REASON_CONNECT_TIMEOUT: u32 = 4u32
+pub const PARENT_REASON_PID_MISMATCH: u32 = 5u32
+pub const PARENT_REASON_HELLO_INVALID: u32 = 6u32
+pub const PARENT_REASON_FRAME_TIMEOUT: u32 = 7u32
+pub const PARENT_REASON_PROTOCOL: u32 = 8u32
+pub const PARENT_REASON_HELPER_ERROR: u32 = 9u32
+pub const PARENT_REASON_INCOMPLETE_STREAM: u32 = 10u32
+pub const PARENT_REASON_CANCELLED: u32 = 11u32
+pub const PARENT_REASON_NEEDS_ADMIN: u32 = 12u32
+pub const PARENT_REASON_NOT_NTFS: u32 = 13u32
+
+pub struct ParentSession {
+    pub state: u32
+    pub reason: u32
+    pub expected_pid: u32
+    pub launched_ms: u64
+    pub last_frame_ms: u64
+    pub chunks: u64
+    pub records_received: u64
+    pub total_records: u64 // 0 until VOLUME_INFO geometry known
+    pub helper_stage: u32
+    pub helper_error: u32
+}
+
+pub fn parent_session_new() -> ParentSession {
+    ParentSession {
+        state: PARENT_STATE_IDLE,
+        reason: PARENT_REASON_NONE,
+        expected_pid: 0u32,
+        launched_ms: 0,
+        last_frame_ms: 0,
+        chunks: 0,
+        records_received: 0,
+        total_records: 0,
+        helper_stage: 0u32,
+        helper_error: 0u32,
+    }
+}
+
+priv fn parent_session_fallback(mut s: ParentSession, reason: u32) {
+    if s.state == PARENT_STATE_DONE || s.state == PARENT_STATE_FALLBACK {
+        return
+    }
+    s.state = PARENT_STATE_FALLBACK
+    s.reason = reason
+}
+
+pub fn parent_session_pipe_created(mut s: ParentSession, ok: bool) {
+    if s.state != PARENT_STATE_IDLE { return }
+    if ok {
+        s.state = PARENT_STATE_PIPE_CREATED
+    } else {
+        parent_session_fallback(mut s, PARENT_REASON_PIPE_CREATE_FAILED)
+    }
+}
+
+// Launch outcome: pid != 0 starts the connect clock. 1223 is the user
+// declining UAC — a choice, not an error: distinct reason so the
+// notice can be neutral and the app never re-prompts in the same run.
+pub fn parent_session_launched(
+    mut s: ParentSession,
+    pid: u32,
+    win32_error: u32,
+    now_ms: u64,
+) {
+    if s.state != PARENT_STATE_PIPE_CREATED { return }
+    if pid != 0u32 {
+        s.expected_pid = pid
+        s.launched_ms = now_ms
+        s.last_frame_ms = now_ms
+        s.state = PARENT_STATE_AWAITING_CONNECT
+    } else if win32_error == PARENT_ERROR_CANCELLED {
+        parent_session_fallback(mut s, PARENT_REASON_UAC_DECLINED)
+    } else {
+        parent_session_fallback(mut s, PARENT_REASON_LAUNCH_FAILED)
+    }
+}
+
+// Connect outcome. ERROR_PIPE_CONNECTED means the helper connected
+// between CreateNamedPipe and ConnectNamedPipe — success, not
+// failure (the shim already folds it into success; kept here so the
+// machine is correct for any executor). Client PID must equal the
+// launched PID before any frame is read.
+pub fn parent_session_connected(
+    mut s: ParentSession,
+    connect_ok: bool,
+    win32_error: u32,
+    client_pid: u32,
+    now_ms: u64,
+) {
+    if s.state != PARENT_STATE_AWAITING_CONNECT { return }
+    if !connect_ok && win32_error != PARENT_ERROR_PIPE_CONNECTED {
+        parent_session_fallback(mut s, PARENT_REASON_PROTOCOL)
+        return
+    }
+    if client_pid == 0u32 || client_pid != s.expected_pid {
+        parent_session_fallback(mut s, PARENT_REASON_PID_MISMATCH)
+        return
+    }
+    s.last_frame_ms = now_ms
+    s.state = PARENT_STATE_AUTHENTICATING
+}
+
+// HELLO outcome: wire_validate_hello already checked shape, version
+// and nonce echo; here the claimed PID must also match. Only then may
+// VOLUME_INFO/chunk payloads reach the parser.
+pub fn parent_session_hello(
+    mut s: ParentSession,
+    hello_ok: bool,
+    claimed_pid: u32,
+    now_ms: u64,
+) {
+    if s.state != PARENT_STATE_AUTHENTICATING { return }
+    if !hello_ok || claimed_pid != s.expected_pid {
+        parent_session_fallback(mut s, PARENT_REASON_HELLO_INVALID)
+        return
+    }
+    s.last_frame_ms = now_ms
+    s.state = PARENT_STATE_STREAMING
+}
+
+pub fn parent_session_volume_info(
+    mut s: ParentSession,
+    total_records: u64,
+    now_ms: u64,
+) {
+    if s.state != PARENT_STATE_STREAMING { return }
+    s.total_records = total_records
+    s.last_frame_ms = now_ms
+}
+
+pub fn parent_session_chunk(mut s: ParentSession, records: u64, now_ms: u64) {
+    if s.state != PARENT_STATE_STREAMING { return }
+    s.chunks = s.chunks + 1
+    s.records_received = s.records_received + records
+    s.last_frame_ms = now_ms
+}
+
+// END accepted by the wire stream (byte totals cross-checked there)
+// and by the executor (record totals). Records received must cover
+// the geometry total exactly — a short or overlong stream is a
+// fallback, never a silently partial "fast" result.
+pub fn parent_session_end(mut s: ParentSession) {
+    if s.state != PARENT_STATE_STREAMING { return }
+    if s.total_records == 0 || s.records_received != s.total_records {
+        parent_session_fallback(mut s, PARENT_REASON_INCOMPLETE_STREAM)
+        return
+    }
+    s.state = PARENT_STATE_DONE
+}
+
+// Helper FRAME_ERROR(stage, win32): map the two cases with specific
+// locale copy; everything else is the generic unavailable notice.
+pub fn parent_session_helper_error(
+    mut s: ParentSession,
+    stage: u32,
+    win32_error: u32,
+) {
+    if s.state == PARENT_STATE_DONE || s.state == PARENT_STATE_FALLBACK {
+        return
+    }
+    s.helper_stage = stage
+    s.helper_error = win32_error
+    if stage == WIRE_STAGE_VOLUME_OPEN
+        && win32_error == PARENT_ERROR_ACCESS_DENIED {
+        parent_session_fallback(mut s, PARENT_REASON_NEEDS_ADMIN)
+    } else if stage == WIRE_STAGE_VOLUME_DATA {
+        parent_session_fallback(mut s, PARENT_REASON_NOT_NTFS)
+    } else {
+        parent_session_fallback(mut s, PARENT_REASON_HELPER_ERROR)
+    }
+}
+
+// Read EOF/broken-pipe is clean only after END. Before END it means
+// the helper died mid-stream — discard partial data, walk.
+pub fn parent_session_read_eof(mut s: ParentSession) {
+    parent_session_fallback(mut s, PARENT_REASON_INCOMPLETE_STREAM)
+}
+
+pub fn parent_session_protocol_error(mut s: ParentSession) {
+    parent_session_fallback(mut s, PARENT_REASON_PROTOCOL)
+}
+
+pub fn parent_session_cancel(mut s: ParentSession) {
+    parent_session_fallback(mut s, PARENT_REASON_CANCELLED)
+}
+
+// Watchdog tick. Monotonic clock (GetTickCount64); now < reference is
+// treated as no elapsed time (never fires early on a clock anomaly).
+// The executor normally enforces the deadline inside the bounded shim
+// wait and only ticks to label the timeout; this stays the pure,
+// boundary-tested statement of the rule.
+pub fn parent_session_tick(mut s: ParentSession, now_ms: u64) {
+    if s.state == PARENT_STATE_AWAITING_CONNECT {
+        if now_ms >= s.launched_ms
+            && now_ms - s.launched_ms > PARENT_CONNECT_TIMEOUT_MS {
+            parent_session_fallback(mut s, PARENT_REASON_CONNECT_TIMEOUT)
+        }
+    } else if s.state == PARENT_STATE_AUTHENTICATING
+        || s.state == PARENT_STATE_STREAMING {
+        if now_ms >= s.last_frame_ms
+            && now_ms - s.last_frame_ms > PARENT_FRAME_TIMEOUT_MS {
+            parent_session_fallback(mut s, PARENT_REASON_FRAME_TIMEOUT)
+        }
+    }
+}
+
+// Real progress, no fake percentage: permille of records received, or
+// .None until VOLUME_INFO gives the total (CLI spec rule).
+pub fn parent_progress_permille(s: ParentSession) -> Option<u64> {
+    if s.total_records == 0 { return .None }
+    let done = if s.records_received > s.total_records {
+        s.total_records
+    } else {
+        s.records_received
+    }
+    .Some(done * 1000 / s.total_records)
+}
+
+// Locale key for the fallback notice (app/i18n.blood;
+// error.fast_declined is the key integration adds EN + Roman Urdu).
+pub fn parent_fallback_locale_key(reason: u32) -> str {
+    if reason == PARENT_REASON_UAC_DECLINED {
+        return "error.fast_declined"
+    }
+    if reason == PARENT_REASON_NEEDS_ADMIN {
+        return "error.fast_needs_admin"
+    }
+    if reason == PARENT_REASON_NOT_NTFS { return "error.fast_not_ntfs" }
+    "error.fast_unavailable"
+}
+
+// Cleanup contract, ordered: disconnect, close pipe. Pending
+// overlapped I/O is cancelled and drained inside the shim before any
+// shim call returns, so no separate cancel action exists here.
+// Closing the pipe is also the cancellation signal to the helper.
+// There is deliberately no terminate/wait action: the parent cannot
+// kill an elevated process and must not block on it.
+pub const PARENT_CLEANUP_DISCONNECT: u32 = 1u32
+pub const PARENT_CLEANUP_CLOSE_PIPE: u32 = 2u32
+
+pub fn parent_cleanup_actions(s: ParentSession) -> Vec<u32> {
+    if s.state == PARENT_STATE_IDLE {
+        return [] // pipe never created, nothing to close
+    }
+    [PARENT_CLEANUP_DISCONNECT, PARENT_CLEANUP_CLOSE_PIPE]
+}
+
+// One attempt per --fast invocation, always. A declined UAC or failed
+// helper must never loop into a second prompt in the same run.
+pub fn parent_retry_allowed(s: ParentSession) -> bool {
+    let _ = s.state
+    false
+}
+
+// --- Win32 wrappers (guard-dominated, UNCOMPILED-ON-WINDOWS) -----------------
+
+pub fn parent_utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+priv fn parent_keep<T>(_v: T) {}
+
+priv fn parent_zeros_u8(n: u64) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    while buf.len() < n {
+        buf.push(0u8)
+    }
+    buf
+}
+
+priv fn parent_zeros_u16(n: u64) -> Vec<u16> {
+    let buf: Vec<u16> = []
+    while buf.len() < n {
+        buf.push(0u16)
+    }
+    buf
+}
+
+// Units up to the first NUL (Win32 output buffers are NUL-terminated;
+// trailing capacity is not part of the string).
+priv fn parent_utf16_trimmed(buf: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < buf.len() && buf[i] != 0u16 {
+        out.push(buf[i])
+        i = i + 1
+    }
+    out
+}
+
+priv fn parent_now_ms() -> u64 needs { ParentKernel32 } {
+    if !std.os.windows() { return 0 }
+    ParentKernel32.get_tick_count64()
+}
+
+// Fill 16 nonce bytes from the system RNG. Returns false off-Windows
+// or on RNG failure; caller then walks (never a weak fallback RNG).
+pub fn parent_fill_nonce(mut nonce: Vec<u8>) -> bool needs { ParentKernel32 } {
+    if !std.os.windows() { return false }
+    if nonce.len() != 16 { return false }
+    let status = ParentKernel32.bcrypt_gen_random(
+        .None,
+        mut nonce,
+        16u32,
+        PARENT_BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    )
+    status == 0 && parent_nonce_plausible(nonce)
+}
+
+// scan_path -> bare volume GUID. GetVolumePathNameW finds the mount
+// point root for the path (drive root or mounted folder), then
+// GetVolumeNameForVolumeMountPointW maps it to \\?\Volume{guid}\.
+// scan_path is passed as given; the integrator passes the resolved
+// scan root. Failure (network path, no volume) => .None => walk.
+pub fn parent_volume_guid(scan_path: str) -> Option<str>
+    needs { ParentKernel32 } {
+    if !std.os.windows() { return .None }
+    if scan_path.len() == 0 { return .None }
+    let path_w = parent_utf16_nul(scan_path)
+    defer parent_keep(path_w.clone())
+    let mount_buf = parent_zeros_u16(1024)
+    let ok = ParentKernel32.get_volume_path_name_w(
+        path_w,
+        mut mount_buf,
+        1024u32,
+    )
+    if ok == 0 { return .None }
+    let mount_w = parent_utf16_trimmed(mount_buf)
+    if mount_w.len() == 0 { return .None }
+    mount_w.push(0u16)
+    defer parent_keep(mount_w.clone())
+    let guid_buf = parent_zeros_u16(64)
+    let ok2 = ParentKernel32.get_volume_name_for_volume_mount_point_w(
+        mount_w,
+        mut guid_buf,
+        64u32,
+    )
+    if ok2 == 0 { return .None }
+    let name = std.utf16.utf16_to_utf8_lossy(parent_utf16_trimmed(guid_buf))
+    parent_volume_guid_from_name(name)
+}
+
+// Own exe path via GetModuleFileNameW, validated. .None off-Windows,
+// on truncation (return == buffer size), or on a non-drive path.
+pub fn parent_exe_path() -> Option<str> needs { ParentKernel32 } {
+    if !std.os.windows() { return .None }
+    let buf = parent_zeros_u16(4096)
+    let len = ParentKernel32.get_module_file_name_w(.None, mut buf, 4096u32)
+    if len == 0u32 || len >= 4096u32 { return .None }
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    while i < len.to_u64() {
+        units.push(buf[i])
+        i = i + 1
+    }
+    let path = std.utf16.utf16_to_utf8_lossy(units)
+    if !parent_valid_exe_path(path.clone()) { return .None }
+    .Some(path)
+}
+
+pub fn parent_create_pipe(
+    plan: ParentPlan,
+    mut win32_error: u32,
+) -> ParentHandle needs { ParentShim } {
+    if !std.os.windows() {
+        win32_error = 120u32
+        return ParentHandle { raw: PARENT_INVALID_HANDLE_RAW }
+    }
+    let name_w = parent_utf16_nul(plan.pipe_name.clone())
+    defer parent_keep(name_w.clone())
+    let raw: u64 = PARENT_INVALID_HANDLE_RAW
+    let ok = ParentShim.create_parent_pipe(
+        name_w,
+        plan.open_mode,
+        plan.pipe_mode,
+        plan.max_instances,
+        plan.out_buffer,
+        plan.in_buffer,
+        mut raw,
+        mut win32_error,
+    )
+    if ok == 0 {
+        return ParentHandle { raw: PARENT_INVALID_HANDLE_RAW }
+    }
+    ParentHandle { raw }
+}
+
+pub fn parent_launch_helper(
+    exe_path: str,
+    parameters: str,
+    mut win32_error: u32,
+) -> u32 needs { ParentShim } {
+    if !std.os.windows() {
+        win32_error = 120u32
+        return 0u32
+    }
+    if !parent_valid_exe_path(exe_path.clone()) {
+        win32_error = 87u32 // ERROR_INVALID_PARAMETER-shaped
+        return 0u32
+    }
+    let file_w = parent_utf16_nul(exe_path)
+    let params_w = parent_utf16_nul(parameters)
+    defer parent_keep(file_w.clone())
+    defer parent_keep(params_w.clone())
+    let pid: u32 = 0
+    let ok = ParentShim.shell_execute_runas(
+        file_w,
+        params_w,
+        mut pid,
+        mut win32_error,
+    )
+    if ok == 0 { return 0u32 }
+    pid
+}
+
+priv fn parent_close_pipe(pipe: ParentHandle) needs { ParentKernel32 } {
+    if !std.os.windows() { return }
+    if parent_handle_is_invalid(pipe.clone()) { return }
+    let _ = ParentKernel32.disconnect_named_pipe(pipe.clone())
+    let _ = ParentKernel32.close_handle(pipe)
+}
+
+// --- executor -----------------------------------------------------------------
+
+// One fast attempt for scan_path's volume. See header for the exact
+// sequence. Never retries, never prompts twice, never returns partial
+// chunks. Caller falls back to the walk scan on ok == false and shows
+// reason_key's locale string.
+pub fn parent_try_fast(scan_path: str) -> ParentOutcome
+    needs { ParentKernel32, ParentShim } {
+    if !std.os.windows() {
+        return parent_fail("error.fast_unavailable")
+    }
+
+    let volume_guid = match parent_volume_guid(scan_path) {
+        .Some(g) => g
+        .None => return parent_fail("error.fast_unavailable")
+    }
+    let nonce = parent_zeros_u8(16)
+    if !parent_fill_nonce(mut nonce) {
+        return parent_fail("error.fast_unavailable")
+    }
+    let plan = match parent_plan(nonce.clone(), volume_guid) {
+        .Some(p) => p
+        .None => return parent_fail("error.fast_unavailable")
+    }
+    let exe_path = match parent_exe_path() {
+        .Some(p) => p
+        .None => return parent_fail("error.fast_unavailable")
+    }
+
+    let session = parent_session_new()
+    let pipe_error: u32 = 0
+    let pipe = parent_create_pipe(plan.clone(), mut pipe_error)
+    parent_session_pipe_created(
+        mut session,
+        !parent_handle_is_invalid(pipe.clone()),
+    )
+    if session.state == PARENT_STATE_FALLBACK {
+        return parent_fail(parent_fallback_locale_key(session.reason))
+    }
+
+    let launch_error: u32 = 0
+    let helper_pid = parent_launch_helper(
+        exe_path,
+        plan.parameters.clone(),
+        mut launch_error,
+    )
+    parent_session_launched(
+        mut session,
+        helper_pid,
+        launch_error,
+        parent_now_ms(),
+    )
+    if session.state == PARENT_STATE_FALLBACK {
+        let key = parent_fallback_locale_key(session.reason)
+        parent_close_pipe(pipe)
+        return parent_fail(key)
+    }
+
+    // Bounded overlapped connect: only the remaining watchdog budget.
+    let connect_budget = parent_remaining_ms(
+        session.launched_ms,
+        PARENT_CONNECT_TIMEOUT_MS,
+        parent_now_ms(),
+    )
+    let connect_error: u32 = 0
+    let connect_result = if connect_budget == 0u32 {
+        0
+    } else {
+        ParentShim.pipe_connect_overlapped(
+            pipe.raw,
+            connect_budget,
+            mut connect_error,
+        )
+    }
+    if connect_result == 0 {
+        // Shim waited the full budget, cancelled and drained.
+        parent_session_fallback(mut session, PARENT_REASON_CONNECT_TIMEOUT)
+        let key = parent_fallback_locale_key(session.reason)
+        parent_close_pipe(pipe)
+        return parent_fail(key)
+    }
+    let client_pid: u32 = 0
+    if connect_result > 0 {
+        let _ = ParentKernel32.get_named_pipe_client_process_id(
+            pipe.clone(),
+            mut client_pid,
+        )
+    }
+    parent_session_connected(
+        mut session,
+        connect_result > 0,
+        connect_error,
+        client_pid,
+        parent_now_ms(),
+    )
+    if session.state == PARENT_STATE_FALLBACK {
+        let key = parent_fallback_locale_key(session.reason)
+        parent_close_pipe(pipe)
+        return parent_fail(key)
+    }
+
+    // Read loop: bounded overlapped reads -> FrameStream -> session.
+    let stream = wire_frame_stream_new()
+    let chunks: Vec<Vec<u8>> = []
+    let record_size: u64 = 0
+    let total_records: u64 = 0
+    let read_buf = parent_zeros_u8(PARENT_READ_BUFFER_BYTES)
+    while session.state == PARENT_STATE_AUTHENTICATING
+        || session.state == PARENT_STATE_STREAMING {
+        let budget = parent_remaining_ms(
+            session.last_frame_ms,
+            PARENT_FRAME_TIMEOUT_MS,
+            parent_now_ms(),
+        )
+        if budget == 0u32 {
+            parent_session_fallback(mut session, PARENT_REASON_FRAME_TIMEOUT)
+            break
+        }
+        let bytes_read: u32 = 0
+        let read_error: u32 = 0
+        let read_result = ParentShim.pipe_read_overlapped(
+            pipe.raw,
+            mut read_buf,
+            PARENT_READ_BUFFER_BYTES.to_u32(),
+            budget,
+            mut bytes_read,
+            mut read_error,
+        )
+        if read_result == 0 {
+            parent_session_fallback(mut session, PARENT_REASON_FRAME_TIMEOUT)
+            break
+        }
+        if read_result < 0 || bytes_read == 0u32 {
+            // Broken pipe / EOF / read failure before END.
+            parent_session_read_eof(mut session)
+            break
+        }
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < bytes_read.to_u64() {
+            data.push(read_buf[i])
+            i = i + 1
+        }
+        let frames = wire_frame_stream_feed(mut stream, data)
+        let fi: u64 = 0
+        while fi < frames.len() {
+            let frame = frames[fi].clone()
+            let now = parent_now_ms()
+            if frame.frame_type == WIRE_FRAME_HELLO {
+                if session.state != PARENT_STATE_AUTHENTICATING {
+                    parent_session_protocol_error(mut session)
+                } else {
+                    match wire_validate_hello(frame.payload, nonce.clone()) {
+                        .Some(claimed_pid) => parent_session_hello(
+                            mut session,
+                            true,
+                            claimed_pid,
+                            now,
+                        )
+                        .None => parent_session_hello(mut session, false, 0u32, now)
+                    }
+                }
+            } else if frame.frame_type == WIRE_FRAME_VOLUME_INFO {
+                if session.state != PARENT_STATE_STREAMING
+                    || record_size != 0 {
+                    parent_session_protocol_error(mut session)
+                } else {
+                    match parent_parse_volume_info(frame.payload) {
+                        .Some(geometry) => {
+                            record_size = geometry.0
+                            total_records = geometry.1
+                            parent_session_volume_info(
+                                mut session,
+                                total_records,
+                                now,
+                            )
+                        }
+                        .None => parent_session_protocol_error(mut session)
+                    }
+                }
+            } else if frame.frame_type == WIRE_FRAME_MFT_CHUNK {
+                if session.state != PARENT_STATE_STREAMING {
+                    parent_session_protocol_error(mut session)
+                } else {
+                    match parent_chunk_records(
+                        frame.payload,
+                        record_size,
+                        session.records_received,
+                    ) {
+                        .Some(raw) => {
+                            let records = raw.len() / record_size
+                            chunks.push(raw)
+                            parent_session_chunk(mut session, records, now)
+                        }
+                        .None => parent_session_protocol_error(mut session)
+                    }
+                }
+            } else if frame.frame_type == WIRE_FRAME_END {
+                if session.state != PARENT_STATE_STREAMING
+                    || frame.payload.len() != 20 {
+                    parent_session_protocol_error(mut session)
+                } else {
+                    let end_records = wire_rd_u64_le(frame.payload, 0)
+                    let end_bytes = wire_rd_u64_le(frame.payload, 8)
+                    if end_records != total_records
+                        || end_records != session.records_received
+                        || record_size == 0
+                        || end_bytes != end_records * record_size {
+                        parent_session_fallback(
+                            mut session,
+                            PARENT_REASON_INCOMPLETE_STREAM,
+                        )
+                    } else {
+                        parent_session_end(mut session)
+                    }
+                }
+            } else if frame.frame_type == WIRE_FRAME_ERROR {
+                if frame.payload.len() != 8 {
+                    parent_session_protocol_error(mut session)
+                } else {
+                    parent_session_helper_error(
+                        mut session,
+                        wire_rd_u32_le(frame.payload, 0),
+                        wire_rd_u32_le(frame.payload, 4),
+                    )
+                }
+            } else {
+                parent_session_protocol_error(mut session)
+            }
+            if session.state == PARENT_STATE_FALLBACK
+                || session.state == PARENT_STATE_DONE {
+                break
+            }
+            fi = fi + 1
+        }
+        if stream.failed {
+            // Latched wire violation; no-op if a frame already
+            // labelled the fallback (first reason wins).
+            parent_session_protocol_error(mut session)
+        }
+    }
+
+    parent_close_pipe(pipe)
+    if session.state == PARENT_STATE_DONE {
+        return ParentOutcome {
+            ok: true,
+            reason_key: "",
+            chunks: chunks,
+            record_size: record_size,
+            total_records: total_records,
+        }
+    }
+    // Partial chunks dropped here by construction (parent_fail).
+    parent_fail(parent_fallback_locale_key(session.reason))
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure logic only, runnable on Linux. parent_try_fast itself is
+// never called in tests: on Windows it would pop UAC.
+// ---------------------------------------------------------------------------
+
+fn parent_test_nonce() -> Vec<u8> {
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 255u8]
+}
+
+test "parent plan binds pipe, parameters and pipe flags" {
+    match parent_plan(parent_test_nonce(), "12345678-1234-1234-1234-123456789abc") {
+        .Some(plan) => {
+            assert plan.pipe_name
+                == "\\\\.\\pipe\\faisladisk-mft-000102030405060708090a0b0c0d0eff"
+            assert plan.parameters
+                == "--elevated-helper --pipe \\\\.\\pipe\\faisladisk-mft-000102030405060708090a0b0c0d0eff --volume 12345678-1234-1234-1234-123456789abc --nonce 000102030405060708090a0b0c0d0eff --mode mft"
+            assert plan.open_mode
+                == (PARENT_PIPE_ACCESS_INBOUND
+                    | PARENT_FILE_FLAG_FIRST_PIPE_INSTANCE
+                    | PARENT_FILE_FLAG_OVERLAPPED)
+            assert plan.max_instances == 1u32
+            assert plan.out_buffer == 0u32
+            assert plan.in_buffer == 1_048_576u32
+        }
+        .None => assert false
+    }
+    match parent_plan(parent_test_nonce(), "{12345678-1234-1234-1234-123456789abc}") {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match parent_plan(
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        "12345678-1234-1234-1234-123456789abc",
+    ) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    assert !parent_nonce_plausible([7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8])
+    assert parent_nonce_plausible(parent_test_nonce())
+}
+
+test "parent volume guid from mount point name" {
+    match parent_volume_guid_from_name(
+        "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\",
+    ) {
+        .Some(g) => assert g == "12345678-1234-1234-1234-123456789abc"
+        .None => assert false
+    }
+    // Uppercase hex folded, trailing backslash optional.
+    match parent_volume_guid_from_name(
+        "\\\\?\\Volume{12345678-ABCD-1234-1234-123456789ABC}",
+    ) {
+        .Some(g) => assert g == "12345678-abcd-1234-1234-123456789abc"
+        .None => assert false
+    }
+    match parent_volume_guid_from_name("C:\\") {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match parent_volume_guid_from_name(
+        "\\\\?\\Volume{12345678-1234-1234-1234-123456789abz}\\",
+    ) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match parent_volume_guid_from_name(
+        "\\\\.\\Volume{12345678-1234-1234-1234-123456789abc}\\",
+    ) {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "parent exe path validation" {
+    assert parent_valid_exe_path("C:\\Users\\Zefi\\Downloads\\faisladisk.exe")
+    assert parent_valid_exe_path("D:\\Program Files\\FaislaDisk\\faisladisk.EXE")
+    assert !parent_valid_exe_path("faisladisk.exe")
+    assert !parent_valid_exe_path("\\\\server\\share\\faisladisk.exe")
+    assert !parent_valid_exe_path("\\\\?\\C:\\faisladisk.exe")
+    assert !parent_valid_exe_path("C:\\faisladisk.dll")
+    assert !parent_valid_exe_path("C:\\\"faisladisk\".exe")
+}
+
+test "parent remaining watchdog budget" {
+    assert parent_remaining_ms(1000, 30_000, 1000) == 30_000u32
+    assert parent_remaining_ms(1000, 30_000, 16_000) == 15_000u32
+    assert parent_remaining_ms(1000, 30_000, 31_000) == 0u32
+    assert parent_remaining_ms(1000, 30_000, 99_000) == 0u32
+    // Clock anomaly never fires early.
+    assert parent_remaining_ms(100_000, 30_000, 5) == 30_000u32
+}
+
+fn parent_test_volume_info() -> Vec<u8> {
+    // total_clusters 1000, bps 512, bpc 4096, record 1024,
+    // mft_valid 102400 (100 records), mft_start_lcn 10, count 100.
+    let buf = parent_zeros_u8(WIRE_VOLUME_INFO_BYTES)
+    buf[8] = 0xE8u8
+    buf[9] = 0x03u8 // total_clusters 1000
+    buf[25] = 0x02u8 // bytes_per_sector 512 = 0x0200
+    buf[29] = 0x10u8 // bytes_per_cluster 4096 = 0x1000
+    buf[33] = 0x04u8 // record size 1024 = 0x0400
+    buf[37] = 0x90u8 // mft_valid 102400 = 0x0001_9000
+    buf[38] = 0x01u8
+    buf[44] = 10u8
+    buf[52] = 100u8
+    buf
+}
+
+test "parent volume info parse and rejection" {
+    match parent_parse_volume_info(parent_test_volume_info()) {
+        .Some(g) => {
+            assert g.0 == 1024
+            assert g.1 == 100
+        }
+        .None => assert false
+    }
+    let short = parent_zeros_u8(59)
+    match parent_parse_volume_info(short) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // Record count inconsistent with mft_valid / record_size.
+    let bad = parent_test_volume_info()
+    bad[52] = 99u8
+    match parent_parse_volume_info(bad) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // Bad record size.
+    let bad2 = parent_test_volume_info()
+    bad2[33] = 0x08u8 // 2048
+    match parent_parse_volume_info(bad2) {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "parent chunk records continuity and alignment" {
+    let payload = parent_zeros_u8(8 + 2048)
+    payload[8] = 0x46u8 // 'F' first record byte
+    match parent_chunk_records(payload.clone(), 1024, 0) {
+        .Some(raw) => {
+            assert raw.len() == 2048
+            assert raw[0] == 0x46u8
+        }
+        .None => assert false
+    }
+    // Gap: first_record 2 while 0 expected.
+    let gap = parent_zeros_u8(8 + 1024)
+    gap[0] = 2u8
+    match parent_chunk_records(gap, 1024, 0) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // Torn record body.
+    let torn = parent_zeros_u8(8 + 1000)
+    match parent_chunk_records(torn, 1024, 0) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // No geometry yet.
+    match parent_chunk_records(payload, 0, 0) {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "parent happy path session reaches done with real progress" {
+    let s = parent_session_new()
+    parent_session_pipe_created(mut s, true)
+    assert s.state == PARENT_STATE_PIPE_CREATED
+    parent_session_launched(mut s, 4242u32, 0u32, 1000)
+    assert s.state == PARENT_STATE_AWAITING_CONNECT
+    parent_session_connected(mut s, true, 0u32, 4242u32, 1500)
+    assert s.state == PARENT_STATE_AUTHENTICATING
+    parent_session_hello(mut s, true, 4242u32, 1600)
+    assert s.state == PARENT_STATE_STREAMING
+    match parent_progress_permille(s.clone()) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    parent_session_volume_info(mut s, 10000, 1700)
+    parent_session_chunk(mut s, 4096, 2000)
+    parent_session_chunk(mut s, 4096, 2300)
+    match parent_progress_permille(s.clone()) {
+        .Some(p) => assert p == 819
+        .None => assert false
+    }
+    parent_session_chunk(mut s, 1808, 2600)
+    parent_session_end(mut s)
+    assert s.state == PARENT_STATE_DONE
+    assert s.reason == PARENT_REASON_NONE
+    assert !parent_retry_allowed(s.clone())
+    assert parent_cleanup_actions(s.clone()).len() == 2
+}
+
+test "parent uac decline and launch failure fall back distinctly" {
+    let s = parent_session_new()
+    parent_session_pipe_created(mut s, true)
+    parent_session_launched(mut s, 0u32, PARENT_ERROR_CANCELLED, 1000)
+    assert s.state == PARENT_STATE_FALLBACK
+    assert s.reason == PARENT_REASON_UAC_DECLINED
+    assert parent_fallback_locale_key(s.reason) == "error.fast_declined"
+    assert !parent_retry_allowed(s.clone())
+
+    let s2 = parent_session_new()
+    parent_session_pipe_created(mut s2, false)
+    assert s2.reason == PARENT_REASON_PIPE_CREATE_FAILED
+    assert parent_fallback_locale_key(s2.reason) == "error.fast_unavailable"
+
+    let s3 = parent_session_new()
+    assert parent_cleanup_actions(s3.clone()).len() == 0
+}
+
+test "parent pid mismatch and bad hello never reach streaming" {
+    let s = parent_session_new()
+    parent_session_pipe_created(mut s, true)
+    parent_session_launched(mut s, 4242u32, 0u32, 1000)
+    parent_session_connected(mut s, true, 0u32, 9999u32, 1100)
+    assert s.state == PARENT_STATE_FALLBACK
+    assert s.reason == PARENT_REASON_PID_MISMATCH
+
+    let s2 = parent_session_new()
+    parent_session_pipe_created(mut s2, true)
+    parent_session_launched(mut s2, 4242u32, 0u32, 1000)
+    parent_session_connected(mut s2, false, PARENT_ERROR_PIPE_CONNECTED, 4242u32, 1100)
+    assert s2.state == PARENT_STATE_AUTHENTICATING
+    parent_session_hello(mut s2, true, 1111u32, 1200)
+    assert s2.reason == PARENT_REASON_HELLO_INVALID
+}
+
+test "parent watchdog fires on connect and frame silence, not early" {
+    let s = parent_session_new()
+    parent_session_pipe_created(mut s, true)
+    parent_session_launched(mut s, 4242u32, 0u32, 1000)
+    parent_session_tick(mut s, 1000 + PARENT_CONNECT_TIMEOUT_MS)
+    assert s.state == PARENT_STATE_AWAITING_CONNECT
+    parent_session_tick(mut s, 1000 + PARENT_CONNECT_TIMEOUT_MS + 1)
+    assert s.reason == PARENT_REASON_CONNECT_TIMEOUT
+
+    let s2 = parent_session_new()
+    parent_session_pipe_created(mut s2, true)
+    parent_session_launched(mut s2, 4242u32, 0u32, 0)
+    parent_session_connected(mut s2, true, 0u32, 4242u32, 100)
+    parent_session_hello(mut s2, true, 4242u32, 200)
+    parent_session_chunk(mut s2, 4096, 5000)
+    parent_session_tick(mut s2, 5000 + PARENT_FRAME_TIMEOUT_MS)
+    assert s2.state == PARENT_STATE_STREAMING
+    parent_session_tick(mut s2, 5000 + PARENT_FRAME_TIMEOUT_MS + 1)
+    assert s2.reason == PARENT_REASON_FRAME_TIMEOUT
+
+    let s3 = parent_session_new()
+    parent_session_pipe_created(mut s3, true)
+    parent_session_launched(mut s3, 4242u32, 0u32, 100000)
+    parent_session_tick(mut s3, 5)
+    assert s3.state == PARENT_STATE_AWAITING_CONNECT
+}
+
+test "parent helper error mapping and incomplete stream" {
+    let s = parent_session_new()
+    parent_session_pipe_created(mut s, true)
+    parent_session_launched(mut s, 4242u32, 0u32, 0)
+    parent_session_connected(mut s, true, 0u32, 4242u32, 10)
+    parent_session_hello(mut s, true, 4242u32, 20)
+    parent_session_helper_error(mut s, WIRE_STAGE_VOLUME_OPEN, PARENT_ERROR_ACCESS_DENIED)
+    assert s.reason == PARENT_REASON_NEEDS_ADMIN
+    assert parent_fallback_locale_key(s.reason) == "error.fast_needs_admin"
+
+    let s2 = parent_session_new()
+    parent_session_pipe_created(mut s2, true)
+    parent_session_launched(mut s2, 4242u32, 0u32, 0)
+    parent_session_connected(mut s2, true, 0u32, 4242u32, 10)
+    parent_session_hello(mut s2, true, 4242u32, 20)
+    parent_session_helper_error(mut s2, WIRE_STAGE_VOLUME_DATA, 1u32)
+    assert s2.reason == PARENT_REASON_NOT_NTFS
+    assert parent_fallback_locale_key(s2.reason) == "error.fast_not_ntfs"
+
+    let s3 = parent_session_new()
+    parent_session_pipe_created(mut s3, true)
+    parent_session_launched(mut s3, 4242u32, 0u32, 0)
+    parent_session_connected(mut s3, true, 0u32, 4242u32, 10)
+    parent_session_hello(mut s3, true, 4242u32, 20)
+    parent_session_volume_info(mut s3, 10000, 30)
+    parent_session_chunk(mut s3, 4096, 40)
+    parent_session_read_eof(mut s3)
+    assert s3.reason == PARENT_REASON_INCOMPLETE_STREAM
+
+    // Short END and overlong END both discard to walk.
+    let s4 = parent_session_new()
+    parent_session_pipe_created(mut s4, true)
+    parent_session_launched(mut s4, 4242u32, 0u32, 0)
+    parent_session_connected(mut s4, true, 0u32, 4242u32, 10)
+    parent_session_hello(mut s4, true, 4242u32, 20)
+    parent_session_volume_info(mut s4, 10000, 30)
+    parent_session_chunk(mut s4, 4096, 40)
+    parent_session_end(mut s4)
+    assert s4.reason == PARENT_REASON_INCOMPLETE_STREAM
+}
+
+test "parent cancel and terminal states are sticky" {
+    let s = parent_session_new()
+    parent_session_pipe_created(mut s, true)
+    parent_session_launched(mut s, 4242u32, 0u32, 0)
+    parent_session_cancel(mut s)
+    assert s.reason == PARENT_REASON_CANCELLED
+    parent_session_connected(mut s, true, 0u32, 4242u32, 10)
+    assert s.state == PARENT_STATE_FALLBACK
+    parent_session_tick(mut s, 999999)
+    assert s.reason == PARENT_REASON_CANCELLED
+    // First reason wins over a later protocol error.
+    parent_session_protocol_error(mut s)
+    assert s.reason == PARENT_REASON_CANCELLED
+    let actions = parent_cleanup_actions(s.clone())
+    assert actions[1] == PARENT_CLEANUP_CLOSE_PIPE
+}
+
+test "parent failure outcome shape" {
+    let outcome = parent_fail("error.fast_unavailable")
+    assert !outcome.ok
+    assert outcome.reason_key == "error.fast_unavailable"
+    assert outcome.chunks.len() == 0
+    assert outcome.record_size == 0
+    assert outcome.total_records == 0
+}

@@ -173,5 +173,8 @@
   "bench.runs_line": "Martaba (ms): {runs} · kam se kam {min} · zyada se zyada {max}",
   "bench.unstable": "Khabardar: martabon ke darmiyan kul jama badal gaya — benchmark ke dauraan folder tabdeel hua.",
   "error.runs_value": "Ghalat --runs qeemat '{value}' (1-21 honi chahiye).",
-  "scan.allocated": "Disk par asal jagah: {size} ({bytes} bytes, {source})"
+  "scan.allocated": "Disk par asal jagah: {size} ({bytes} bytes, {source})",
+  "search.age_unknown": "Note: {count} milti-julti files ki umar maloom nahi thi, is liye --older-than ne unhein chhor diya.",
+  "error.fast_unavailable": "Tez scan (MFT) yahan nahi chal saka. Aam scan (folder walk) par wapas ja rahe hain — sust hai, jawab wohi milenge.",
+  "error.fast_declined": "Admin ijazat nahi mili, is liye Tez scan NTFS MFT nahi parh sakta. Aam scan (folder walk) par wapas ja rahe hain — sust hai, jawab wohi milenge."
 }

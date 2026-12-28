@@ -1,10 +1,91 @@
 namespace faisladisk
 
-// Doctor + bench (Sprint 4, per docs/DOCTOR_WIRING.md). Std-only:
-// unknown facts print as unknown, never guessed. FFI probes (admin,
-// AVX2 on Windows, drive, peak RAM) wait for the enumeration FFI
-// mechanism — adding kernel32 externs to the app package breaks the
-// Linux link today (proven Sprint 4: undefined symbol GetTickCount64).
+// Doctor + bench (Sprint 4, per docs/DOCTOR_WIRING.md; doctor FFI
+// merged Sprint 7 per docs/DOCTOR_FFI_MERGE.md, from
+// spikes/doctor-ffi). Unknown facts print as unknown, never guessed;
+// doctor never exits nonzero for a weird PC (bad args stay exit 2 in
+// main's parser).
+//
+// FFI contract (same proven shape as winffi.blood /
+// docs/WIN_FFI_PATH.md option 1): every extern call below lives in
+// doctor_probe_windows, called only under compile-time
+// `if std.os.windows()`; Linux/macOS link ffi_stub.c sentinels
+// (never called), Windows links real kernel32 + shell32
+// (app/package.blood). STATUS: pure helpers tested on Linux; the
+// five doctor symbols are UNCOMPILED-ON-WINDOWS until windows CI +
+// the N4200 receipt (expected there: AVX2 no, admin no unless
+// elevated, C: NTFS fixed).
+//
+// Service split: DoctorKernel32/DoctorShell32 are doctor's own
+// read-only services. Kernel32 (winffi.blood, shareable, walk
+// workers) is deliberately NOT redeclared or extended here, and
+// doctor's services are NOT shareable — only the main thread calls
+// them, pool workers never reach admin/drive probes. No
+// write/delete/elevate symbol; the package symbol list is the
+// audit surface.
+
+// ---------------------------------------------------------------------------
+// Constants (Win32 SDK values; re-verify against SDK headers in CI)
+// ---------------------------------------------------------------------------
+
+// PROCESSOR_FEATURE_ID: PF_AVX2_INSTRUCTIONS_AVAILABLE.
+pub const DOCTOR_PF_AVX2: u32 = 40u32
+
+// GetDriveTypeW return values.
+pub const DOCTOR_DRIVE_UNKNOWN: u32 = 0u32
+pub const DOCTOR_DRIVE_NO_ROOT_DIR: u32 = 1u32
+pub const DOCTOR_DRIVE_REMOVABLE: u32 = 2u32
+pub const DOCTOR_DRIVE_FIXED: u32 = 3u32
+pub const DOCTOR_DRIVE_REMOTE: u32 = 4u32
+pub const DOCTOR_DRIVE_CDROM: u32 = 5u32
+pub const DOCTOR_DRIVE_RAMDISK: u32 = 6u32
+
+extern service DoctorKernel32 {
+    fn is_processor_feature_present(feature: u32) -> i32
+        = "IsProcessorFeaturePresent"
+    fn get_drive_type_w(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    // Volume name / serial / flags not needed: NULLs via Option, only
+    // the filesystem name buffer is read back. @ptr mut = flat u16*.
+    fn get_volume_information_w(
+        @ptr root: [u16],
+        vol_name: Option<std.ffi.Ptr<u16>>,
+        vol_name_size: u32,
+        serial: Option<std.ffi.Ptr<u32>>,
+        max_component: Option<std.ffi.Ptr<u32>>,
+        fs_flags: Option<std.ffi.Ptr<u32>>,
+        @ptr mut fs_name: [u16],
+        fs_name_size: u32,
+    ) -> i32 = "GetVolumeInformationW"
+    // ULARGE_INTEGER out-params as 1-element u64 buffers (@ptr mut = u64*).
+    fn get_disk_free_space_ex_w(
+        @ptr root: [u16],
+        @ptr mut free_available: [u64],
+        @ptr mut total: [u64],
+        @ptr mut total_free: [u64],
+    ) -> i32 = "GetDiskFreeSpaceExW"
+}
+
+extern service DoctorShell32 {
+    fn is_user_an_admin() -> i32 = "IsUserAnAdmin"
+}
+
+// ---------------------------------------------------------------------------
+// Data shapes
+// ---------------------------------------------------------------------------
+
+// Structured drive facts (replaces the pre-rendered English
+// drive_line, which bypassed i18n). Each fact fails soft to
+// "unknown" independently; free/total are valid only when
+// space_known. root is the drive actually probed (e.g. "C:\\"),
+// "" when nothing was probed (non-Windows).
+pub struct DoctorDriveFacts {
+    pub root: str
+    pub drive_type: str
+    pub filesystem: str
+    pub free_bytes: u64
+    pub total_bytes: u64
+    pub space_known: bool
+}
 
 pub struct DoctorInfo {
     pub os: str
@@ -13,7 +94,14 @@ pub struct DoctorInfo {
     pub avx2: str
     pub cores: u64
     pub admin: str
-    pub drive_line: str
+    pub drive: DoctorDriveFacts
+}
+
+// Windows probe result before it folds into DoctorInfo.
+pub struct DoctorFfiFacts {
+    pub avx2: str
+    pub admin: str
+    pub drive: DoctorDriveFacts
 }
 
 pub struct BenchResult {
@@ -27,16 +115,153 @@ pub struct BenchResult {
     pub totals_stable: bool
 }
 
+pub fn doctor_drive_unknown() -> DoctorDriveFacts {
+    DoctorDriveFacts {
+        root: "",
+        drive_type: "unknown",
+        filesystem: "unknown",
+        free_bytes: 0,
+        total_bytes: 0,
+        space_known: false,
+    }
+}
+
 pub fn doctor_median_u64(mut xs: Vec<u64>) -> u64 {
     if xs.len() == 0 { return 0 }
     xs.sort_by { (a: u64, b: u64) -> std.Ordering => a.cmp(b) }
     xs[xs.len() / 2]
 }
 
+// ---------------------------------------------------------------------------
+// Pure classification — tested on Linux, no FFI.
+// Doctor honesty rule: a failed probe is "unknown", never a guessed no.
+// ---------------------------------------------------------------------------
+
+// Win32 BOOL: nonzero = TRUE. Only call this when the API itself
+// succeeded; IsProcessorFeaturePresent/IsUserAnAdmin have no failure
+// mode distinct from FALSE, so on Windows their result is always
+// yes/no. IsUserAnAdmin answers "is this process token elevated",
+// not "is the account an administrator" — exactly the fact Fast
+// scan (MFT helper) needs; render wording must not claim more.
+pub fn doctor_bool_yes_no(win32_bool: i32) -> str {
+    if win32_bool != 0 {
+        return "yes"
+    }
+    "no"
+}
+
+pub fn doctor_drive_type_name(code: u32) -> str {
+    if code == DOCTOR_DRIVE_REMOVABLE {
+        return "removable"
+    }
+    if code == DOCTOR_DRIVE_FIXED {
+        return "fixed"
+    }
+    if code == DOCTOR_DRIVE_REMOTE {
+        return "remote"
+    }
+    if code == DOCTOR_DRIVE_CDROM {
+        return "cdrom"
+    }
+    if code == DOCTOR_DRIVE_RAMDISK {
+        return "ramdisk"
+    }
+    // DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR / anything new: unknown,
+    // never guessed (a no-root-dir root path is a caller bug, and
+    // doctor prints unknown rather than inventing a type).
+    "unknown"
+}
+
+pub fn doctor_units_eq(a: Vec<u16>, b: Vec<u16>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Filesystem name from the UTF-16 buffer GetVolumeInformationW fills
+// (NUL-terminated). Match the filesystems doctor cares about by
+// exact UTF-16 units; anything else non-empty is "other" (doctor
+// only needs the NTFS answer for Fast-scan eligibility, not a
+// general decoder). Empty buffer = unknown.
+pub fn doctor_fs_name_from_utf16(units: Vec<u16>) -> str {
+    let name: Vec<u16> = []
+    for u in units {
+        if u == 0u16 {
+            break
+        }
+        name.push(u)
+    }
+    if name.len() == 0 {
+        return "unknown"
+    }
+    if doctor_units_eq(name, [0x4Eu16, 0x54u16, 0x46u16, 0x53u16]) {
+        return "NTFS"
+    }
+    if doctor_units_eq(name, [0x65u16, 0x78u16, 0x46u16, 0x41u16, 0x54u16]) {
+        return "exFAT"
+    }
+    if doctor_units_eq(name, [0x46u16, 0x41u16, 0x54u16, 0x33u16, 0x32u16]) {
+        return "FAT32"
+    }
+    if doctor_units_eq(name, [0x52u16, 0x65u16, 0x46u16, 0x53u16]) {
+        return "ReFS"
+    }
+    if doctor_units_eq(name, [0x46u16, 0x41u16, 0x54u16]) {
+        return "FAT"
+    }
+    "other"
+}
+
+pub fn doctor_fs_is_ntfs(fs_name: str) -> bool {
+    fs_name == "NTFS"
+}
+
+// Free-space percent as tenths (e.g. 423 = 42.3%), integer-only like
+// export percent. total 0 (unknown) -> 0; caller checks space_known.
+pub fn doctor_free_percent_tenths(free_bytes: u64, total_bytes: u64) -> u64 {
+    if total_bytes == 0 {
+        return 0
+    }
+    // free <= total on any sane volume; clamp so a corrupt pair can
+    // never print >100.0%.
+    let free = free_bytes
+    if free > total_bytes {
+        free = total_bytes
+    }
+    (free * 1000) / total_bytes
+}
+
+// Doctor takes no path, so it probes the system drive: SYSTEMDRIVE
+// validated against ^[A-Za-z]:$ and returned as e.g. "C:\\".
+// Missing/malformed falls back to "C:\\" — and the render prints
+// the drive letter actually probed, so the fallback is visible,
+// never silent. No username, no path beyond the drive letter.
+pub fn doctor_system_root_from(env_value: str) -> str {
+    if env_value.len() == 2 && env_value[1..2] == ":" {
+        let letter = env_value[0..1]
+        if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".contains(letter) {
+            return "$letter:\\"
+        }
+    }
+    "C:\\"
+}
+
 fn doctor_env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     try { std.os.env(name)? } catch {
         std.NotFound { .. } => fallback
     }
+}
+
+fn doctor_system_root() -> str needs { std.sys.Env } {
+    doctor_system_root_from(doctor_env_or("SYSTEMDRIVE", ""))
 }
 
 fn doctor_linux_cpuinfo() -> (str, str, u64) needs { std.sys.Fs } {
@@ -78,8 +303,84 @@ fn doctor_arch_name() -> str {
     }
 }
 
-pub fn doctor_probe() -> DoctorInfo needs { std.sys.Env, std.sys.Fs } {
-    let (model, avx2, linux_cores) = doctor_linux_cpuinfo()
+// ---------------------------------------------------------------------------
+// Win32 probe. Every extern call in the doctor path lives in this
+// function; it is called only under `if std.os.windows()` in
+// doctor_probe and NEVER from tests (on Linux it would hit the
+// ffi_stub.c sentinels and manufacture facts that look real).
+// root must be a drive root like "C:\\" (trailing backslash required
+// by GetDriveTypeW/GetVolumeInformationW). Each fact fails soft to
+// unknown independently — doctor never exits nonzero for a weird PC.
+// ---------------------------------------------------------------------------
+
+fn doctor_probe_windows(root: str) -> DoctorFfiFacts
+    needs { DoctorKernel32, DoctorShell32 }
+{
+    let wide = winffi_utf16_nul(root.clone())
+    let avx2 = doctor_bool_yes_no(
+        DoctorKernel32.is_processor_feature_present(DOCTOR_PF_AVX2))
+    let admin = doctor_bool_yes_no(DoctorShell32.is_user_an_admin())
+    let drive_type = doctor_drive_type_name(DoctorKernel32.get_drive_type_w(wide))
+
+    let fs_buf: Vec<u16> = []
+    let i = 0u64
+    while i < 64 {
+        fs_buf.push(0u16)
+        i = i + 1
+    }
+    let fs_ok = DoctorKernel32.get_volume_information_w(
+        wide,
+        .None,
+        0u32,
+        .None,
+        .None,
+        .None,
+        mut fs_buf,
+        64u32,
+    )
+    let filesystem = "unknown"
+    if fs_ok != 0 {
+        filesystem = doctor_fs_name_from_utf16(fs_buf)
+    }
+
+    let free_avail: Vec<u64> = [0u64]
+    let total: Vec<u64> = [0u64]
+    let total_free: Vec<u64> = [0u64]
+    let space_ok = DoctorKernel32.get_disk_free_space_ex_w(
+        wide,
+        mut free_avail,
+        mut total,
+        mut total_free,
+    )
+    let free_bytes = 0u64
+    let total_bytes = 0u64
+    let space_known = false
+    if space_ok != 0 && total[0] > 0 {
+        // free_available (quota-aware) is what the user can actually
+        // use; total_free is kept by the API but not reported.
+        free_bytes = free_avail[0]
+        total_bytes = total[0]
+        space_known = true
+    }
+
+    DoctorFfiFacts {
+        avx2,
+        admin,
+        drive: DoctorDriveFacts {
+            root: root.clone(),
+            drive_type,
+            filesystem,
+            free_bytes,
+            total_bytes,
+            space_known,
+        },
+    }
+}
+
+pub fn doctor_probe() -> DoctorInfo
+    needs { std.sys.Env, std.sys.Fs, DoctorKernel32, DoctorShell32 }
+{
+    let (model, linux_avx2, linux_cores) = doctor_linux_cpuinfo()
     let cpu_model = if model != "" {
         model
     } else {
@@ -87,16 +388,29 @@ pub fn doctor_probe() -> DoctorInfo needs { std.sys.Env, std.sys.Fs } {
     }
     let env_cores = std.num.parse_u64(doctor_env_or("NUMBER_OF_PROCESSORS", "")) ?? 0
     let cores = if linux_cores > 0 { linux_cores } else { env_cores }
+    let avx2 = linux_avx2
+    let admin = "unknown"
+    let drive = doctor_drive_unknown()
+    if std.os.windows() {
+        let facts = doctor_probe_windows(doctor_system_root())
+        avx2 = facts.avx2
+        admin = facts.admin
+        drive = facts.drive
+    }
     DoctorInfo {
         os: doctor_os_name(),
         arch: doctor_arch_name(),
         cpu_model,
         avx2,
         cores,
-        admin: "unknown",
-        drive_line: "",
+        admin,
+        drive,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Render — pure and literal-testable.
+// ---------------------------------------------------------------------------
 
 fn doctor_fill(template: str, key: str, value: str) -> str {
     template.replace("{$key}", value)
@@ -110,6 +424,70 @@ fn doctor_yes_no(lang: str, v: str) -> str {
     } else {
         t(lang, "doctor.unknown")
     }
+}
+
+// Drive line from structured facts. Partial facts must not collapse
+// to drive_unknown and lose e.g. the NTFS answer Fast-scan
+// eligibility depends on. Uses doctor.drive today; the
+// doctor.drive_fs_only / doctor.drive_space_only keys and a {type}
+// placeholder in doctor.drive (docs/DOCTOR_FFI_MERGE.md §5) are
+// picked up automatically once i18n gains them — t() returns the
+// key itself for a missing key, which is how absence is detected.
+// The drive type token (fixed/removable/...) prints in English in
+// both languages, same convention as machine-readable receipt lines.
+fn doctor_drive_render(drive: DoctorDriveFacts, lang: str) -> str {
+    let fs_known = drive.filesystem != "unknown"
+    let type_known = drive.drive_type != "unknown"
+    if !fs_known && !type_known && !drive.space_known {
+        return t(lang, "doctor.drive_unknown")
+    }
+    // Pass the drive letter only: the template carries the colon.
+    let letter = if drive.root.len() >= 1 { drive.root[0..1] } else { "C" }
+    if drive.space_known {
+        if !fs_known {
+            let partial = t(lang, "doctor.drive_space_only")
+            if partial != "doctor.drive_space_only" {
+                return doctor_fill(doctor_fill(doctor_fill(doctor_fill(
+                    partial, "drive", letter),
+                    "free", format_size(drive.free_bytes)),
+                    "total", format_size(drive.total_bytes)),
+                    "type", drive.drive_type.clone())
+            }
+        }
+        let template = t(lang, "doctor.drive")
+        let fs_value = if fs_known {
+            drive.filesystem.clone()
+        } else {
+            t(lang, "doctor.unknown")
+        }
+        // Until the template gains {type}, fold the type into the
+        // filesystem slot: "C: NTFS (fixed), ... free of ...".
+        if type_known && !template.contains("{type}") {
+            fs_value = "$fs_value (${drive.drive_type})"
+        }
+        let line = doctor_fill(doctor_fill(doctor_fill(doctor_fill(
+            doctor_fill(template, "drive", letter),
+            "filesystem", fs_value),
+            "free", format_size(drive.free_bytes)),
+            "total", format_size(drive.total_bytes)),
+            "type", drive.drive_type.clone())
+        return line
+    }
+    if fs_known {
+        let template = t(lang, "doctor.drive_fs_only")
+        if template != "doctor.drive_fs_only" {
+            return doctor_fill(doctor_fill(doctor_fill(template,
+                "drive", letter),
+                "filesystem", drive.filesystem.clone()),
+                "type", drive.drive_type.clone())
+        }
+        if type_known {
+            return "$letter: ${drive.filesystem} (${drive.drive_type})"
+        }
+        return "$letter: ${drive.filesystem}"
+    }
+    // Only the drive type is known.
+    "$letter: ${drive.drive_type}"
 }
 
 pub fn doctor_render(info: DoctorInfo, lang: str) -> str {
@@ -134,11 +512,7 @@ pub fn doctor_render(info: DoctorInfo, lang: str) -> str {
         out.push(t(lang, "doctor.admin_unknown"))
     }
     out.push("\n")
-    if info.drive_line == "" {
-        out.push(t(lang, "doctor.drive_unknown"))
-    } else {
-        out.push(info.drive_line.clone())
-    }
+    out.push(doctor_drive_render(info.drive, lang))
     out.push("\n")
     out
 }
@@ -244,6 +618,11 @@ pub fn bench_render(r: BenchResult, path: str, runs: u64, lang: str) -> str {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Tests — pure helpers + render literals only. doctor_probe_windows
+// is never called here (Linux stubs must not manufacture facts).
+// ---------------------------------------------------------------------------
+
 test "doctor median" {
     let a: Vec<u64> = [5, 1, 3]
     assert doctor_median_u64(mut a) == 3
@@ -253,19 +632,153 @@ test "doctor median" {
     assert doctor_median_u64(mut c) == 0
 }
 
-test "doctor render n4200 shape honest unknown" {
+test "doctor win32 bool yes no" {
+    assert doctor_bool_yes_no(1) == "yes"
+    assert doctor_bool_yes_no(-1) == "yes"
+    assert doctor_bool_yes_no(0) == "no"
+}
+
+test "doctor drive type names" {
+    assert doctor_drive_type_name(DOCTOR_DRIVE_FIXED) == "fixed"
+    assert doctor_drive_type_name(DOCTOR_DRIVE_REMOVABLE) == "removable"
+    assert doctor_drive_type_name(DOCTOR_DRIVE_REMOTE) == "remote"
+    assert doctor_drive_type_name(DOCTOR_DRIVE_CDROM) == "cdrom"
+    assert doctor_drive_type_name(DOCTOR_DRIVE_RAMDISK) == "ramdisk"
+    assert doctor_drive_type_name(DOCTOR_DRIVE_UNKNOWN) == "unknown"
+    assert doctor_drive_type_name(DOCTOR_DRIVE_NO_ROOT_DIR) == "unknown"
+    assert doctor_drive_type_name(99u32) == "unknown"
+}
+
+test "doctor fs name ntfs" {
+    let units: Vec<u16> = [0x4Eu16, 0x54u16, 0x46u16, 0x53u16, 0u16, 0x58u16]
+    assert doctor_fs_name_from_utf16(units) == "NTFS"
+    assert doctor_fs_is_ntfs("NTFS")
+    assert !doctor_fs_is_ntfs("exFAT")
+    assert !doctor_fs_is_ntfs("unknown")
+}
+
+test "doctor fs name empty is unknown" {
+    let zeros: Vec<u16> = [0u16, 0u16]
+    assert doctor_fs_name_from_utf16(zeros) == "unknown"
+    let empty: Vec<u16> = []
+    assert doctor_fs_name_from_utf16(empty) == "unknown"
+}
+
+test "doctor fs name other and exfat" {
+    let exfat: Vec<u16> = [0x65u16, 0x78u16, 0x46u16, 0x41u16, 0x54u16, 0u16]
+    assert doctor_fs_name_from_utf16(exfat) == "exFAT"
+    let fat32: Vec<u16> = [0x46u16, 0x41u16, 0x54u16, 0x33u16, 0x32u16, 0u16]
+    assert doctor_fs_name_from_utf16(fat32) == "FAT32"
+    let refs: Vec<u16> = [0x52u16, 0x65u16, 0x46u16, 0x53u16, 0u16]
+    assert doctor_fs_name_from_utf16(refs) == "ReFS"
+    let fat: Vec<u16> = [0x46u16, 0x41u16, 0x54u16, 0u16]
+    assert doctor_fs_name_from_utf16(fat) == "FAT"
+    let weird: Vec<u16> = [0x46u16, 0x41u16, 0x54u16, 0xE9u16, 0u16]
+    assert doctor_fs_name_from_utf16(weird) == "other"
+}
+
+test "doctor free percent tenths" {
+    assert doctor_free_percent_tenths(50u64, 200u64) == 250
+    assert doctor_free_percent_tenths(200u64, 200u64) == 1000
+    assert doctor_free_percent_tenths(0u64, 200u64) == 0
+    assert doctor_free_percent_tenths(10u64, 0u64) == 0
+    // corrupt pair clamps to 100.0%
+    assert doctor_free_percent_tenths(300u64, 200u64) == 1000
+}
+
+test "doctor pf avx2 constant" {
+    assert DOCTOR_PF_AVX2 == 40u32
+}
+
+test "doctor system root validation" {
+    assert doctor_system_root_from("C:") == "C:\\"
+    assert doctor_system_root_from("c:") == "c:\\"
+    assert doctor_system_root_from("D:") == "D:\\"
+    // malformed / missing -> visible C:\ fallback
+    assert doctor_system_root_from("CC:") == "C:\\"
+    assert doctor_system_root_from("C") == "C:\\"
+    assert doctor_system_root_from("\\\\srv") == "C:\\"
+    assert doctor_system_root_from("C:\\") == "C:\\"
+    assert doctor_system_root_from("1:") == "C:\\"
+    assert doctor_system_root_from("") == "C:\\"
+}
+
+test "doctor render linux shape honest unknown" {
     let info = DoctorInfo {
-        os: "Windows", arch: "x86_64",
+        os: "Linux", arch: "x86_64",
         cpu_model: "Intel64 Family 6 Model 92 Stepping 9",
-        avx2: "unknown", cores: 4, admin: "unknown", drive_line: "",
+        avx2: "unknown", cores: 4, admin: "unknown",
+        drive: doctor_drive_unknown(),
     }
     let out = doctor_render(info, "en")
     assert out.contains("AVX2: unknown")
     assert out.contains("Admin rights: unknown")
     assert !out.contains("Admin rights: yes")
     assert !out.contains("Admin rights: no")
+    assert out.contains("Drive type/free space: unknown")
     let ur = doctor_render(info, "ur-roman")
     assert ur.contains("na-maloom")
+}
+
+test "doctor render n4200 shape ffi facts" {
+    // Expected on Zefi's N4200 after the FFI merge, unelevated:
+    // AVX2 no, admin no, C: NTFS (fixed) with real free/total.
+    let info = DoctorInfo {
+        os: "Windows", arch: "x86_64",
+        cpu_model: "Intel64 Family 6 Model 92 Stepping 9",
+        avx2: "no", cores: 4, admin: "no",
+        drive: DoctorDriveFacts {
+            root: "C:\\", drive_type: "fixed", filesystem: "NTFS",
+            free_bytes: 10737418240, total_bytes: 107374182400,
+            space_known: true,
+        },
+    }
+    let out = doctor_render(info, "en")
+    assert out.contains("AVX2: no")
+    assert out.contains("Admin rights: no")
+    assert out.contains("C: NTFS (fixed), 10.0 GiB free of 100.0 GiB")
+    assert !out.contains("unknown")
+    let ur = doctor_render(info, "ur-roman")
+    assert ur.contains("C: NTFS (fixed)")
+    assert ur.contains("khali")
+    assert !ur.contains("na-maloom")
+}
+
+test "doctor render partial drive facts kept" {
+    // Filesystem known, space probe failed: NTFS answer must survive.
+    let fs_only = DoctorInfo {
+        os: "Windows", arch: "x86_64", cpu_model: "x",
+        avx2: "no", cores: 4, admin: "no",
+        drive: DoctorDriveFacts {
+            root: "C:\\", drive_type: "fixed", filesystem: "NTFS",
+            free_bytes: 0, total_bytes: 0, space_known: false,
+        },
+    }
+    let out = doctor_render(fs_only, "en")
+    assert out.contains("C: NTFS (fixed)")
+    assert !out.contains("Drive type/free space: unknown")
+    // Space known, filesystem probe failed: sizes must survive.
+    let space_only = DoctorInfo {
+        os: "Windows", arch: "x86_64", cpu_model: "x",
+        avx2: "yes", cores: 8, admin: "yes",
+        drive: DoctorDriveFacts {
+            root: "D:\\", drive_type: "fixed", filesystem: "unknown",
+            free_bytes: 10737418240, total_bytes: 107374182400,
+            space_known: true,
+        },
+    }
+    let out2 = doctor_render(space_only, "en")
+    assert out2.contains("D: unknown (fixed), 10.0 GiB free of 100.0 GiB")
+    // Type only.
+    let type_only = DoctorInfo {
+        os: "Windows", arch: "x86_64", cpu_model: "x",
+        avx2: "no", cores: 4, admin: "no",
+        drive: DoctorDriveFacts {
+            root: "E:\\", drive_type: "removable", filesystem: "unknown",
+            free_bytes: 0, total_bytes: 0, space_known: false,
+        },
+    }
+    assert doctor_render(type_only, "en").contains("E: removable")
 }
 
 test "bench render unstable warning" {

@@ -2,10 +2,11 @@
 
 Reviewed each sprint (Spiral: riskiest unknown first). Likelihood/Impact:
 L/M/H. Owner = lane/role accountable for mitigation. Status as of
-29 Dec 2026 (Sprint 6 start; Sprint 5 shipped single-package FFI
-enumeration — guard + Linux stub — allocated live `dir-enum-extd`,
-N4200 bench median 2.327 s / 33,216 items / 14,274 items/s, ~9× the
-20.839 s baseline, see `docs/SPRINT6.md`). This register is decision input, not decoration:
+29 Dec 2026 (Sprint 7 start; Sprint 6 shipped `search` live +
+`--fast` honest fallback, 69/69 tests, pushed `be505b1`; MFT parser/
+helper-IPC/geometry spikes proven on Linux, Windows runtime unproven;
+N4200 bench median 2.327 s / 33,216 items / 14,274 items/s stands,
+see `docs/SPRINT7.md`). This register is decision input, not decoration:
 a risk hitting its trigger forces the stated contingency or a gate decision.
 
 | ID | Risk | L | I | Mitigation (in place / planned) | Trigger → Contingency | Owner |
@@ -17,15 +18,16 @@ a risk hitting its trigger forces the stated contingency or a gate decision.
 | R-05 | **HEC / coursework time** — HEC deadline 31 Dec 2026, 5–8 hrs/week cap; build competes with application + semester | H | M | Lanes need Zefi only for N4200 run + gate decisions; resumable sprints, trunk stays green; HEC explicitly first (SDLC note) | HEC consumes sprint → pause, carry items explicitly to next sprint; two consecutive lost sprints → re-plan phases, cut scope before quality | Zefi / parent |
 | R-06 | **Name squatting / brand collision** — FaislaDisk looks free (GitHub/domains/winget, 28 Dec checks) but GitHub org/repo claimed 28 Dec, domains/handles unclaimed; bare "Faisla" already crowded (faisla.ai, faisla.app taken) | M | M | Always full **FaislaDisk** compound (TRADEMARK.md); claim order ready: GitHub repo/org → faisladisk.com → X/YouTube handles; winget `Zefi.FaislaDisk` at release | Name taken before claim → fall back to shortlist (JagahDo/Halqo/Velume) before public release; never ship under bare Faisla | Zefi (claims), parent |
 | R-07 | **SmartScreen / AV false positives** — unsigned exe doing raw-disk reads looks like malware to heuristics; user fear kills adoption | H | M | Portable ZIP + SHA-256, honest README, draft-only releases, never suggest disabling protections (NFR-10); SignPath Foundation route documented for post-release signing; unelevated main + minimal helper | AV flags alpha → publish hashes + VirusTotal-style transparency, submit false-positive reports; signing moves earlier in roadmap | Lane 7 (DevOps) |
-| R-08 | **MFT complexity / parity failure** — extension records, ADS, WOF/dedup accounting, orphans; totals diverge from WizTree/WinDirStat | M | H | Synthetic-fixture parser 20/20 + fuzz/property plan; parity gate (0.1% counts, 0.05% allocated) before any claim; Python oracle retained; Phase 2 gate G2 | Parity miss unexplained >0.1% → block release claim, categorise differences, fix or reposition as verdict-first tool | Lane 5/6, parent gate |
+| R-08 | **MFT helper live / parity failure** — elevated pipe protocol, DACL, UAC decline, extension records, ADS, WOF/dedup accounting, orphans; totals diverge from WizTree/WinDirStat | M | H | Parser 7/7 + IPC 12/12 + geometry 9/9 on Linux; zero-command nonce+PID protocol; labelled Standard fallback on every failure; parity gate (0.1% counts, 0.05% allocated) before any claim; Phase 2 gate G2 | Helper fails on Windows/N4200 → ship walk-only alpha honestly, `--fast` stays labelled fallback; parity miss unexplained >0.1% → block release claim, categorise, fix or reposition | Lane 1/2, parent gate |
 | R-09 | **Safety incident** — verdict or future cleanup labels protected item deletable; placeholder hydration; TOCTOU delete | L | H | Read-only until Phase 5 (NFR-01); unknown ⇒ Review; protected-set tests (FR-18); never open placeholders; Phase 5 own gate + Recycle-Bin-only + blocklist revalidation | Any protected-set test failure → release blocker, fix before anything ships; incident → stop, disclose, revert feature | Lane 3 (core), Zefi sign-off Phase 5 |
 | R-10 | **Scope creep** — GUI/duplicates/cleanup pulled forward; MVP never ships | M | M | Phase gates + non-goals list (REQUIREMENTS.md); Sprint 1 out-of-scope written in SPRINT1.md; one sprint refined ahead only | New feature demand mid-sprint → backlog it for next sprint unless it burns down a top risk | Parent |
 | R-11 | **Solo-bus-factor / context loss** — one developer + AI lanes; decisions evaporate between sessions | M | M | ADRs, backlog IDs, contracts in SPRINT1.md, lane ownership map; parent integrates + verifies, reports are claims until tests prove them | Lane output contradicts contract → contract wins or parent amends doc same sprint; no silent divergence | Parent |
 
-## Top-3 watchlist for Sprint 6
+## Top-3 watchlist for Sprint 7
 
-1. **R-08 MFT parity** — extension records/ADS/WOF accounting vs
-   WizTree/WinDirStat decides alpha publish.
-2. **R-04 speed on N4200** — MFT bench vs 2.327 s walk median.
+1. **R-08 MFT helper live + parity** — first elevated run on Windows/
+   N4200 (UAC, pipe DACL, raw volume) and totals vs WizTree/WinDirStat
+   decide alpha publish.
+2. **R-04 speed on N4200** — admin MFT bench vs 2.327 s walk median.
 3. **R-05 HEC time** — deadline 31 Dec; lanes need Zefi only for the
-   N4200 retest, build stays resumable.
+   admin N4200 test, build stays resumable.

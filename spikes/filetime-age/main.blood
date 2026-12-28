@@ -1,0 +1,202 @@
+namespace filetimeage
+
+// FaislaDisk Sprint 7 Lane 4 — age from FILETIME (enum + search).
+//
+// Problem proven by Sprint 6 integration: the Windows enumeration path
+// already parses LastWriteTime into WinffiDirEntry.write_filetime
+// (app/winffi.blood, offset 24), but walk_account_enum_file never
+// converts it, so every SearchHit/WalkEntry age_days stays at the -1
+// unknown sentinel and `search --older-than` can never match on
+// Windows. This spike is the pure conversion + filter semantics,
+// tested on Linux with synthetic enum entries. No app/ edits here;
+// integration recipe is in README.md.
+//
+// FILETIME facts (Win32): unsigned 64-bit count of 100 ns intervals
+// since 1601-01-01 UTC. The app stores it as i64 (parser does
+// rd_u64(...).to_i64()), so a raw value with the top bit set arrives
+// negative — that is year ~30828+, i.e. corrupt for our purposes,
+// and must read as unknown, never as a huge age.
+//
+// Overflow trap: converting an absolute FILETIME to Unix nanoseconds
+// multiplies by 100 and overflows i64 at current dates
+// (1.34e17 ticks * 100 = 1.34e19 > 9.22e18). So age is computed as a
+// tick DIFFERENCE divided by ticks-per-day, and "now" is converted
+// the safe direction: Unix ns (std.sys.Clock.wall().ns) / 100 +
+// epoch offset, which fits comfortably.
+//
+// Semantics (match app/search.blood + app/core.blood contracts):
+//   write <= 0          -> -1 unknown (0 = unset; negative = corrupt)
+//   now   <= 0          -> -1 unknown (no trustworthy clock reading)
+//   write > now         -> 0 (future/clock skew: known-not-old; must
+//                              never satisfy older-than or age-based
+//                              Safe verdicts, and is not "unknown")
+//   otherwise           -> floor((now - write) / ticks_per_day)
+// Floor means exactly-90-days matches --older-than 90d (search uses
+// age_days >= older_than_days) and 89d23h does not.
+
+pub const FILETIME_TICKS_PER_DAY: i64 = 864_000_000_000i64
+pub const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000i64
+pub const AGE_UNKNOWN: i64 = -1i64
+
+// Unix-epoch nanoseconds (std.sys.Clock.wall().ns) -> FILETIME ticks.
+// Returns 0 for a pre-epoch/invalid reading so age stays unknown.
+pub fn filetime_from_unix_ns(unix_ns: i64) -> i64 {
+    if unix_ns < 0 {
+        return 0i64
+    }
+    UNIX_EPOCH_FILETIME + unix_ns / 100
+}
+
+pub fn age_days_from_filetime(write_filetime: i64, now_filetime: i64) -> i64 {
+    if write_filetime <= 0 || now_filetime <= 0 {
+        return AGE_UNKNOWN
+    }
+    if write_filetime > now_filetime {
+        return 0i64
+    }
+    (now_filetime - write_filetime) / FILETIME_TICKS_PER_DAY
+}
+
+// Mirror of the age clause in app/search.blood search_consider:
+// older_than_days < 0 means "no filter" (always passes); otherwise
+// unknown age never passes and age must be >= the threshold.
+pub fn age_passes_older_than(age_days: i64, older_than_days: i64) -> bool {
+    if older_than_days < 0 {
+        return true
+    }
+    age_days >= 0 && age_days >= older_than_days
+}
+
+// One enumerated file as the walker sees it (subset of
+// WinffiDirEntry + joined path), for the enum->search simulation.
+pub struct EnumAgeEntry {
+    pub path: str
+    pub size: u64
+    pub write_filetime: i64
+}
+
+pub struct OlderThanResult {
+    pub matched: u64 = 0
+    pub matched_bytes: u64 = 0
+    pub unknown_age: u64 = 0
+}
+
+// Simulate walk_account_enum_file -> search_consider for the age
+// filter only (pattern/min-size already proven in spikes/search).
+// unknown_age counts entries whose age could not be determined, so
+// the render layer can print search.age_unknown only when it is
+// actually true (today app/main.blood prints it unconditionally
+// whenever --older-than is given).
+pub fn enum_older_than(entries: Vec<EnumAgeEntry>, now_filetime: i64, older_than_days: i64) -> OlderThanResult {
+    let out = OlderThanResult {}
+    for e in entries {
+        let age = age_days_from_filetime(e.write_filetime, now_filetime)
+        if age < 0 {
+            out.unknown_age = out.unknown_age + 1
+        }
+        if age_passes_older_than(age, older_than_days) {
+            out.matched = out.matched + 1
+            out.matched_bytes = out.matched_bytes + e.size
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let now = filetime_from_unix_ns(std.sys.Clock.wall().ns)
+        let entries: Vec<EnumAgeEntry> = [
+            EnumAgeEntry { path: "old.iso", size: 100, write_filetime: now - 100 * FILETIME_TICKS_PER_DAY },
+            EnumAgeEntry { path: "new.iso", size: 50, write_filetime: now - FILETIME_TICKS_PER_DAY },
+            EnumAgeEntry { path: "unset.iso", size: 25, write_filetime: 0i64 },
+        ]
+        let r = enum_older_than(entries, now, 90)
+        std.sys.Stdio.write_out("filetime-age spike: ${r.matched} matched, ${r.unknown_age} unknown-age\n")?
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// 2026-12-29T00:00:00Z as FILETIME (unix 1798502400).
+const NOW_2026_12_29: i64 = 134_429_760_000_000_000i64
+
+test "unix ns to filetime epoch anchors" {
+    assert filetime_from_unix_ns(0) == UNIX_EPOCH_FILETIME
+    // 2026-12-29T00:00:00Z in unix ns.
+    assert filetime_from_unix_ns(1_798_502_400_000_000_000i64) == NOW_2026_12_29
+    // Sub-100ns remainder truncates, never rounds into the future.
+    assert filetime_from_unix_ns(199) == UNIX_EPOCH_FILETIME + 1
+    assert filetime_from_unix_ns(-1) == 0i64
+}
+
+test "age whole days floor" {
+    assert age_days_from_filetime(NOW_2026_12_29, NOW_2026_12_29) == 0
+    assert age_days_from_filetime(NOW_2026_12_29 - FILETIME_TICKS_PER_DAY, NOW_2026_12_29) == 1
+    // 89d23h is 89, not 90.
+    let almost = NOW_2026_12_29 - 90 * FILETIME_TICKS_PER_DAY + 3_600_000_000i64 * 10
+    assert age_days_from_filetime(almost, NOW_2026_12_29) == 89
+    // 2026-09-30 -> 2026-12-29 is exactly 90 days.
+    assert age_days_from_filetime(134_352_000_000_000_000i64, NOW_2026_12_29) == 90
+}
+
+test "age unknown and future" {
+    assert age_days_from_filetime(0i64, NOW_2026_12_29) == AGE_UNKNOWN
+    assert age_days_from_filetime(-1i64, NOW_2026_12_29) == AGE_UNKNOWN
+    // Raw u64 with top bit set arrives as negative i64 from the parser.
+    assert age_days_from_filetime(-9_000_000_000_000_000_000i64, NOW_2026_12_29) == AGE_UNKNOWN
+    assert age_days_from_filetime(NOW_2026_12_29, 0i64) == AGE_UNKNOWN
+    // Future write time (clock skew / copied from another machine):
+    // known-not-old, age 0 — not unknown, never old.
+    assert age_days_from_filetime(NOW_2026_12_29 + FILETIME_TICKS_PER_DAY, NOW_2026_12_29) == 0
+    assert age_days_from_filetime(NOW_2026_12_29 + 1, NOW_2026_12_29) == 0
+}
+
+test "older-than predicate mirrors search" {
+    assert age_passes_older_than(90, 90)
+    assert !age_passes_older_than(89, 90)
+    assert !age_passes_older_than(AGE_UNKNOWN, 90)
+    assert !age_passes_older_than(0, 90)
+    assert age_passes_older_than(0, 0)
+    // No filter (-1) passes everything, including unknown age.
+    assert age_passes_older_than(AGE_UNKNOWN, -1)
+    assert age_passes_older_than(5, -1)
+}
+
+test "enum older-than end to end" {
+    let now = NOW_2026_12_29
+    let entries: Vec<EnumAgeEntry> = [
+        EnumAgeEntry { path: "exact90.iso", size: 100, write_filetime: now - 90 * FILETIME_TICKS_PER_DAY },
+        EnumAgeEntry { path: "old120.iso", size: 200, write_filetime: now - 120 * FILETIME_TICKS_PER_DAY },
+        EnumAgeEntry { path: "young10.iso", size: 400, write_filetime: now - 10 * FILETIME_TICKS_PER_DAY },
+        EnumAgeEntry { path: "future.iso", size: 800, write_filetime: now + 5 * FILETIME_TICKS_PER_DAY },
+        EnumAgeEntry { path: "unset.iso", size: 1600, write_filetime: 0i64 },
+        EnumAgeEntry { path: "corrupt.iso", size: 3200, write_filetime: -42i64 },
+    ]
+    let r = enum_older_than(entries, now, 90)
+    assert r.matched == 2
+    assert r.matched_bytes == 300
+    assert r.unknown_age == 2
+}
+
+test "enum older-than no filter matches all but still counts unknown" {
+    let now = NOW_2026_12_29
+    let entries: Vec<EnumAgeEntry> = [
+        EnumAgeEntry { path: "a.iso", size: 10, write_filetime: now - FILETIME_TICKS_PER_DAY },
+        EnumAgeEntry { path: "b.iso", size: 20, write_filetime: 0i64 },
+    ]
+    let r = enum_older_than(entries, now, -1)
+    assert r.matched == 2
+    assert r.matched_bytes == 30
+    assert r.unknown_age == 1
+}
+
+test "age large values no overflow" {
+    // A 2024 leap-day file vs 2026-12-29: 1034 days, computed in
+    // ticks without ever multiplying an absolute FILETIME by 100.
+    assert age_days_from_filetime(133_536_384_000_000_000i64, NOW_2026_12_29) == 1034
+    // Oldest plausible NTFS file (1601 epoch + 1 tick) stays sane.
+    assert age_days_from_filetime(1i64, NOW_2026_12_29) == 155_589
+}

@@ -1,0 +1,806 @@
+namespace mftlive
+
+// FaislaDisk Sprint 7 Lane 1 — parent-side pipe + launch wiring for the
+// elevated MFT helper (docs/MFT_HELPER.md §2, ADR-005).
+//
+// STATUS: pure orchestration logic tested on Linux; Win32 wrappers are
+// typed drafts, UNCOMPILED-ON-WINDOWS until windows-2022 CI + N4200 admin
+// run prove them. No app/ edits in this lane — integration copies this
+// session machine into app/ beside the FrameStream from
+// spikes/mft-helper (one shared wire-format module at that point; the
+// few protocol constants duplicated here are marked as such).
+//
+// Parent sequence this file wires, in order, exactly once per --fast:
+//   1. parent_plan(): 128-bit nonce (BCryptGenRandom) + volume GUID ->
+//      pipe name + validated ShellExecuteEx parameter string.
+//   2. Create pipe FIRST, before elevation: parent_shim.c builds a
+//      per-user DACL (SDDL "D:P(A;;GA;;;OW)") and calls
+//      CreateNamedPipeW(INBOUND | FIRST_PIPE_INSTANCE | OVERLAPPED,
+//      max_instances = 1). Squat-proof, single client ever, no
+//      parent->helper data channel exists at all.
+//   3. Launch same exe via shim ShellExecuteExW("runas"); exe path from
+//      GetModuleFileNameW, never argv[0]. UAC decline (1223) = walk
+//      fallback, no retry, no nag.
+//   4. Overlapped ConnectNamedPipe + WaitForSingleObject in 250 ms
+//      slices, so cancel + watchdog stay live while waiting. A
+//      synchronous connect/read would block both — the parent cannot
+//      kill the elevated helper, so it must never block unboundedly.
+//   5. Authenticate before trusting a byte: GetNamedPipeClientProcessId
+//      == PID ShellExecuteEx returned AND first frame HELLO echoes the
+//      nonce + protocol version + same PID. Nonce alone is not auth
+//      (command lines are same-user visible); PID alone is not auth
+//      (PID reuse); together they bind pipe client to launched helper.
+//   6. Overlapped ReadFile loop feeding FrameStream; watchdog: no frame
+//      for 30 s (streaming) / no connect for 30 s after launch =>
+//      close pipe (helper dies on next WriteFile) + walk fallback.
+//   7. Any failure => labelled walk fallback with a locale key; the
+//      fast attempt is never retried automatically and partial MFT
+//      data is discarded, never presented as a complete scan.
+
+// --- duplicated protocol constants (shared module at integration) ----------
+pub const PROTO_VERSION: u32 = 1u32
+pub const FRAME_HELLO: u8 = 1u8
+pub const FRAME_VOLUME_INFO: u8 = 2u8
+pub const FRAME_MFT_CHUNK: u8 = 3u8
+pub const FRAME_END: u8 = 4u8
+pub const FRAME_ERROR: u8 = 5u8
+pub const PIPE_PREFIX: str = "\\\\.\\pipe\\faisladisk-mft-"
+
+// --- Win32 constants (re-verify against SDK headers in CI) ------------------
+pub const PIPE_ACCESS_INBOUND: u32 = 0x0000_0001u32
+pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000u32
+pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+pub const PIPE_TYPE_BYTE: u32 = 0u32
+pub const PIPE_READMODE_BYTE: u32 = 0u32
+pub const PIPE_WAIT: u32 = 0u32
+pub const ERROR_PIPE_CONNECTED: u32 = 535u32
+pub const ERROR_BROKEN_PIPE: u32 = 109u32
+pub const ERROR_CANCELLED: u32 = 1223u32 // UAC declined
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_IO_PENDING: u32 = 997u32
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_TIMEOUT: u32 = 258u32
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002u32
+pub const INVALID_HANDLE_RAW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+// Pipe sizing: inbound only, so out_buffer is 0. in_buffer 1 MiB is the
+// backpressure knob — helper writes <=1 MiB per WriteFile and blocks on a
+// full pipe, which is exactly the pacing a 4-core N4200 wants while the
+// parent parses 4 MiB chunks (docs/MFT_HELPER.md §2 step 5).
+pub const PIPE_IN_BUFFER: u32 = 1_048_576u32
+pub const PIPE_OUT_BUFFER: u32 = 0u32
+pub const PIPE_MAX_INSTANCES: u32 = 1u32 // one client ever, then close
+pub const READ_BUFFER_BYTES: u64 = 262_144 // 256 KiB per overlapped read
+
+// Timing: ShellExecuteEx returns only after UAC consent, so the connect
+// clock starts with the helper already starting; 30 s covers AV-scan
+// delay on a low-spec PC without hanging the scan. Streaming watchdog
+// 30 s per docs §6. Wait slices keep cancel responsive.
+pub const CONNECT_TIMEOUT_MS: u64 = 30_000
+pub const FRAME_TIMEOUT_MS: u64 = 30_000
+pub const WAIT_SLICE_MS: u32 = 250u32
+
+@repr(transparent)
+pub struct WinHandle {
+    priv raw: u64
+}
+
+pub fn handle_is_invalid(h: WinHandle) -> bool {
+    h.raw == INVALID_HANDLE_RAW
+}
+
+// Parent audit surface: create/connect/identify/read/close a pipe,
+// launch elevation via shim, module path, RNG, monotonic clock. No
+// write-to-disk, delete, lock, or terminate symbol exists — cancellation
+// is closing the pipe, by design (parent cannot kill an elevated
+// process and must never try). NOT shareable: one parent thread owns
+// the session; parser workers receive chunk payloads, never the handle.
+extern service ParentKernel32 {
+    fn connect_named_pipe(h: WinHandle, overlapped: Option<std.ffi.Ptr<u8>>) -> i32 = "ConnectNamedPipe"
+    fn disconnect_named_pipe(h: WinHandle) -> i32 = "DisconnectNamedPipe"
+    fn get_named_pipe_client_process_id(h: WinHandle, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId"
+    fn create_event_w(
+        security_attrs: Option<std.ffi.Ptr<u8>>,
+        manual_reset: i32,
+        initial_state: i32,
+        @ptr name: [u16],
+    ) -> WinHandle = "CreateEventW"
+    fn wait_for_single_object(h: WinHandle, timeout_ms: u32) -> u32 = "WaitForSingleObject"
+    fn get_overlapped_result(
+        h: WinHandle,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+        mut bytes_transferred: u32,
+        wait: i32,
+    ) -> i32 = "GetOverlappedResult"
+    fn cancel_io_ex(h: WinHandle, overlapped: Option<std.ffi.Ptr<u8>>) -> i32 = "CancelIoEx"
+    fn read_file(
+        h: WinHandle,
+        @ptr mut buf: [u8],
+        bytes_to_read: u32,
+        mut bytes_read: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "ReadFile"
+    fn close_handle(h: WinHandle) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+    fn get_module_file_name_w(
+        module: Option<WinHandle>,
+        @ptr mut buf: [u16],
+        size: u32,
+    ) -> u32 = "GetModuleFileNameW"
+    fn bcrypt_gen_random(
+        algorithm: Option<std.ffi.Ptr<u8>>,
+        @ptr mut buf: [u8],
+        bytes: u32,
+        flags: u32,
+    ) -> i32 = "BCryptGenRandom"
+}
+
+// C shim (parent_shim.c): structs Blood 0.0.25 cannot fill without
+// std.Unsafe — SECURITY_ATTRIBUTES + SDDL DACL for pipe creation, and
+// SHELLEXECUTEINFOW for elevation (same shim pattern as
+// spikes/mft-helper/helper_shim.c, extended with pipe creation so the
+// DACL can never be forgotten as NULL at a call site).
+extern service ParentShim {
+    fn create_parent_pipe(
+        @ptr name: [u16],
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buffer: u32,
+        in_buffer: u32,
+        mut pipe_handle: u64,
+        mut win32_error: u32,
+    ) -> i32 = "fd_create_parent_pipe"
+
+    fn shell_execute_runas(
+        @ptr file: [u16],
+        @ptr parameters: [u16],
+        mut helper_pid: u32,
+        mut win32_error: u32,
+    ) -> i32 = "fd_shell_execute_runas"
+}
+
+// --- pure helpers: nonce / GUID / exe path / parameters ---------------------
+// Mirrors spikes/mft-helper validation (lowercase canonical hex, GUID
+// shape, pipe bound to nonce). At integration both sides import one
+// shared module; until then the shapes must stay byte-identical.
+
+pub fn nonce_to_hex(nonce: [u8]) -> Option<str> {
+    if nonce.len() != 16 { return .None }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 0
+    while i < 16 {
+        let b = nonce[i]
+        out.push(digits[(b >> 4u8).to_u64()..(b >> 4u8).to_u64() + 1])
+        out.push(digits[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1])
+        i = i + 1
+    }
+    .Some(out)
+}
+
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None
+}
+
+pub fn valid_volume_guid(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() != 36 { return false }
+    let i: u64 = 0
+    while i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b[i] != 45u8 { return false }
+        } else {
+            match hex_value(b[i]) {
+                .Some(_) => {}
+                .None => return false
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+// RNG failure sentinel guard: a zeroed or single-byte-repeated buffer
+// means BCryptGenRandom did not fill it — never launch with a guessable
+// pipe name. (Real 128-bit random colliding with these shapes is
+// negligible; rejecting costs one walk fallback.)
+pub fn nonce_plausible(nonce: [u8]) -> bool {
+    if nonce.len() != 16 { return false }
+    let i: u64 = 1
+    while i < 16 {
+        if nonce[i] != nonce[0] { return true }
+        i = i + 1
+    }
+    false
+}
+
+// Exe path from GetModuleFileNameW: absolute drive path, .exe suffix, no
+// quote (lpFile is not a command line, spaces are fine; a quote would
+// mean something is deeply wrong). argv[0] is never acceptable here.
+pub fn valid_exe_path(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() < 7 { return false } // shortest: C:\a.exe
+    let drive = b[0]
+    if !((drive >= 65u8 && drive <= 90u8) || (drive >= 97u8 && drive <= 122u8)) {
+        return false
+    }
+    if b[1] != 58u8 || b[2] != 92u8 { return false } // ":\"
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 34u8 { return false } // '"'
+        i = i + 1
+    }
+    let n = b.len()
+    (b[n - 4] == 46u8) // '.'
+        && (b[n - 3] == 101u8 || b[n - 3] == 69u8) // e/E
+        && (b[n - 2] == 120u8 || b[n - 2] == 88u8) // x/X
+        && (b[n - 1] == 101u8 || b[n - 1] == 69u8) // e/E
+}
+
+pub struct ParentPlan {
+    pub pipe_name: str
+    pub parameters: str
+    pub nonce_hex: str
+    pub open_mode: u32
+    pub pipe_mode: u32
+    pub max_instances: u32
+    pub out_buffer: u32
+    pub in_buffer: u32
+}
+
+// Build everything the launch needs from validated parts only. The
+// parameter string contains no user text (pipe = prefix+hex, GUID,
+// hex nonce), so no quoting surface exists.
+pub fn parent_plan(nonce: [u8], volume_guid: str) -> Option<ParentPlan> {
+    if !nonce_plausible(nonce) { return .None }
+    if !valid_volume_guid(volume_guid.clone()) { return .None }
+    match nonce_to_hex(nonce) {
+        .Some(hex) => {
+            let pipe_name = "${PIPE_PREFIX}${hex}"
+            .Some(ParentPlan {
+                pipe_name: pipe_name.clone(),
+                parameters: "--elevated-helper --pipe ${pipe_name} --volume ${volume_guid} --nonce ${hex} --mode mft",
+                nonce_hex: hex,
+                open_mode: PIPE_ACCESS_INBOUND
+                    | FILE_FLAG_FIRST_PIPE_INSTANCE
+                    | FILE_FLAG_OVERLAPPED,
+                pipe_mode: PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                max_instances: PIPE_MAX_INSTANCES,
+                out_buffer: PIPE_OUT_BUFFER,
+                in_buffer: PIPE_IN_BUFFER,
+            })
+        }
+        .None => .None
+    }
+}
+
+// --- session state machine (pure) --------------------------------------------
+//
+// States advance only through the outcome functions below; every
+// failure lands in STATE_FALLBACK with a reason + locale key, and
+// cleanup_actions() says exactly what to close. The Win32 layer is a
+// thin executor: perform the call, feed the outcome, obey the state.
+
+pub const STATE_IDLE: u32 = 0u32
+pub const STATE_PIPE_CREATED: u32 = 1u32
+pub const STATE_AWAITING_CONNECT: u32 = 2u32
+pub const STATE_AUTHENTICATING: u32 = 3u32 // connected, HELLO not yet ok
+pub const STATE_STREAMING: u32 = 4u32
+pub const STATE_DONE: u32 = 5u32
+pub const STATE_FALLBACK: u32 = 6u32
+
+pub const REASON_NONE: u32 = 0u32
+pub const REASON_UAC_DECLINED: u32 = 1u32
+pub const REASON_LAUNCH_FAILED: u32 = 2u32
+pub const REASON_PIPE_CREATE_FAILED: u32 = 3u32
+pub const REASON_CONNECT_TIMEOUT: u32 = 4u32
+pub const REASON_PID_MISMATCH: u32 = 5u32
+pub const REASON_HELLO_INVALID: u32 = 6u32
+pub const REASON_FRAME_TIMEOUT: u32 = 7u32
+pub const REASON_PROTOCOL: u32 = 8u32
+pub const REASON_HELPER_ERROR: u32 = 9u32
+pub const REASON_INCOMPLETE_STREAM: u32 = 10u32
+pub const REASON_CANCELLED: u32 = 11u32
+pub const REASON_NEEDS_ADMIN: u32 = 12u32
+pub const REASON_NOT_NTFS: u32 = 13u32
+
+pub struct ParentSession {
+    pub state: u32
+    pub reason: u32
+    pub expected_pid: u32
+    pub launched_ms: u64
+    pub last_frame_ms: u64
+    pub chunks: u64
+    pub records_received: u64
+    pub total_records: u64 // 0 until VOLUME_INFO geometry known
+    pub helper_stage: u32
+    pub helper_error: u32
+}
+
+pub fn session_new() -> ParentSession {
+    ParentSession {
+        state: STATE_IDLE,
+        reason: REASON_NONE,
+        expected_pid: 0u32,
+        launched_ms: 0,
+        last_frame_ms: 0,
+        chunks: 0,
+        records_received: 0,
+        total_records: 0,
+        helper_stage: 0u32,
+        helper_error: 0u32,
+    }
+}
+
+fn session_fallback(mut s: ParentSession, reason: u32) {
+    s.state = STATE_FALLBACK
+    s.reason = reason
+}
+
+pub fn session_pipe_created(mut s: ParentSession, ok: bool) {
+    if s.state != STATE_IDLE { return }
+    if ok {
+        s.state = STATE_PIPE_CREATED
+    } else {
+        session_fallback(mut s, REASON_PIPE_CREATE_FAILED)
+    }
+}
+
+// Launch outcome: pid != 0 starts the connect clock. 1223 is the user
+// declining UAC — a choice, not an error: distinct reason so the notice
+// can be neutral and the app never re-prompts in the same run.
+pub fn session_launched(mut s: ParentSession, pid: u32, win32_error: u32, now_ms: u64) {
+    if s.state != STATE_PIPE_CREATED { return }
+    if pid != 0u32 {
+        s.expected_pid = pid
+        s.launched_ms = now_ms
+        s.last_frame_ms = now_ms
+        s.state = STATE_AWAITING_CONNECT
+    } else if win32_error == ERROR_CANCELLED {
+        session_fallback(mut s, REASON_UAC_DECLINED)
+    } else {
+        session_fallback(mut s, REASON_LAUNCH_FAILED)
+    }
+}
+
+// Connect outcome. ERROR_PIPE_CONNECTED means the helper connected
+// between CreateNamedPipe and ConnectNamedPipe — success, not failure.
+// Client PID must equal the launched PID before any frame is read.
+pub fn session_connected(
+    mut s: ParentSession,
+    connect_ok: bool,
+    win32_error: u32,
+    client_pid: u32,
+    now_ms: u64,
+) {
+    if s.state != STATE_AWAITING_CONNECT { return }
+    if !connect_ok && win32_error != ERROR_PIPE_CONNECTED {
+        session_fallback(mut s, REASON_PROTOCOL)
+        return
+    }
+    if client_pid == 0u32 || client_pid != s.expected_pid {
+        session_fallback(mut s, REASON_PID_MISMATCH)
+        return
+    }
+    s.last_frame_ms = now_ms
+    s.state = STATE_AUTHENTICATING
+}
+
+// HELLO outcome: FrameStream/validate_hello already checked shape,
+// version and nonce echo; here the claimed PID must also match. Only
+// then may VOLUME_INFO/chunk payloads reach the parser.
+pub fn session_hello(mut s: ParentSession, hello_ok: bool, claimed_pid: u32, now_ms: u64) {
+    if s.state != STATE_AUTHENTICATING { return }
+    if !hello_ok || claimed_pid != s.expected_pid {
+        session_fallback(mut s, REASON_HELLO_INVALID)
+        return
+    }
+    s.last_frame_ms = now_ms
+    s.state = STATE_STREAMING
+}
+
+pub fn session_volume_info(mut s: ParentSession, total_records: u64, now_ms: u64) {
+    if s.state != STATE_STREAMING { return }
+    s.total_records = total_records
+    s.last_frame_ms = now_ms
+}
+
+pub fn session_chunk(mut s: ParentSession, records: u64, now_ms: u64) {
+    if s.state != STATE_STREAMING { return }
+    s.chunks = s.chunks + 1
+    s.records_received = s.records_received + records
+    s.last_frame_ms = now_ms
+}
+
+// END accepted by FrameStream (totals cross-checked there). Records
+// received must also cover the geometry total — a short stream is a
+// fallback, never a silently partial "fast" result.
+pub fn session_end(mut s: ParentSession) {
+    if s.state != STATE_STREAMING { return }
+    if s.total_records > 0 && s.records_received < s.total_records {
+        session_fallback(mut s, REASON_INCOMPLETE_STREAM)
+        return
+    }
+    s.state = STATE_DONE
+}
+
+// Helper FRAME_ERROR(stage, win32): map the two cases with specific
+// existing locale copy; everything else is the generic unavailable
+// notice. Stage numbers per docs/MFT_HELPER.md §4 (2 volume-open,
+// 3 volume-data).
+pub fn session_helper_error(mut s: ParentSession, stage: u32, win32_error: u32) {
+    if s.state == STATE_DONE || s.state == STATE_FALLBACK { return }
+    s.helper_stage = stage
+    s.helper_error = win32_error
+    if stage == 2u32 && win32_error == ERROR_ACCESS_DENIED {
+        session_fallback(mut s, REASON_NEEDS_ADMIN)
+    } else if stage == 3u32 {
+        session_fallback(mut s, REASON_NOT_NTFS)
+    } else {
+        session_fallback(mut s, REASON_HELPER_ERROR)
+    }
+}
+
+// Read outcome: EOF/broken-pipe is clean only after END. Before END it
+// means the helper died mid-stream — discard partial data, walk.
+pub fn session_read_eof(mut s: ParentSession) {
+    if s.state == STATE_DONE || s.state == STATE_FALLBACK { return }
+    session_fallback(mut s, REASON_INCOMPLETE_STREAM)
+}
+
+pub fn session_protocol_error(mut s: ParentSession) {
+    if s.state == STATE_DONE || s.state == STATE_FALLBACK { return }
+    session_fallback(mut s, REASON_PROTOCOL)
+}
+
+pub fn session_cancel(mut s: ParentSession) {
+    if s.state == STATE_DONE || s.state == STATE_FALLBACK { return }
+    session_fallback(mut s, REASON_CANCELLED)
+}
+
+// Watchdog tick, called every WAIT_SLICE_MS while waiting. Monotonic
+// clock (GetTickCount64); now < reference is treated as no elapsed time
+// (never fires early on a clock anomaly).
+pub fn session_tick(mut s: ParentSession, now_ms: u64) {
+    if s.state == STATE_AWAITING_CONNECT {
+        if now_ms >= s.launched_ms && now_ms - s.launched_ms > CONNECT_TIMEOUT_MS {
+            session_fallback(mut s, REASON_CONNECT_TIMEOUT)
+        }
+    } else if s.state == STATE_AUTHENTICATING || s.state == STATE_STREAMING {
+        if now_ms >= s.last_frame_ms && now_ms - s.last_frame_ms > FRAME_TIMEOUT_MS {
+            session_fallback(mut s, REASON_FRAME_TIMEOUT)
+        }
+    }
+}
+
+// Real progress, no fake percentage: permille of records received, or
+// .None until VOLUME_INFO gives the total (CLI spec rule).
+pub fn session_progress_permille(s: ParentSession) -> Option<u64> {
+    if s.total_records == 0 { return .None }
+    let done = if s.records_received > s.total_records {
+        s.total_records
+    } else {
+        s.records_received
+    }
+    .Some(done * 1000 / s.total_records)
+}
+
+// Locale key for the fallback notice. Existing keys reused where they
+// exist (app/i18n.blood); error.fast_declined is the one new key
+// integration must add EN + Roman Urdu with key parity.
+pub fn fallback_locale_key(reason: u32) -> str {
+    if reason == REASON_UAC_DECLINED { return "error.fast_declined" }
+    if reason == REASON_NEEDS_ADMIN { return "error.fast_needs_admin" }
+    if reason == REASON_NOT_NTFS { return "error.fast_not_ntfs" }
+    "error.fast_unavailable"
+}
+
+// Cleanup contract, ordered: cancel pending overlapped I/O, disconnect,
+// close pipe, close event. Closing the pipe is also the cancellation
+// signal to the helper. There is deliberately no terminate/wait action:
+// the parent cannot kill an elevated process and must not block on it.
+pub const CLEANUP_CANCEL_IO: u32 = 1u32
+pub const CLEANUP_DISCONNECT: u32 = 2u32
+pub const CLEANUP_CLOSE_PIPE: u32 = 3u32
+pub const CLEANUP_CLOSE_EVENT: u32 = 4u32
+
+pub fn cleanup_actions(s: ParentSession) -> Vec<u32> {
+    if s.state == STATE_IDLE {
+        return [] // pipe never created, nothing to close
+    }
+    [CLEANUP_CANCEL_IO, CLEANUP_DISCONNECT, CLEANUP_CLOSE_PIPE, CLEANUP_CLOSE_EVENT]
+}
+
+// One attempt per --fast invocation, always. A declined UAC or failed
+// helper must never loop into a second prompt in the same run.
+pub fn retry_allowed(s: ParentSession) -> bool {
+    let _ = s.state
+    false
+}
+
+// --- Win32 wrappers (draft, guard-dominated, UNCOMPILED-ON-WINDOWS) ----------
+
+pub fn utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+priv fn keep<T>(_v: T) {}
+
+// Fill 16 nonce bytes from the system RNG. Returns false off-Windows or
+// on RNG failure; caller then walks (never a weak fallback RNG).
+pub fn fill_nonce(mut nonce: Vec<u8>) -> bool needs { ParentKernel32 } {
+    if !std.os.windows() { return false }
+    if nonce.len() != 16 { return false }
+    let status = ParentKernel32.bcrypt_gen_random(
+        .None,
+        mut nonce,
+        16u32,
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    )
+    status == 0 && nonce_plausible(nonce)
+}
+
+pub fn create_pipe(plan: ParentPlan, mut win32_error: u32) -> WinHandle needs { ParentShim } {
+    if !std.os.windows() {
+        win32_error = 120u32
+        return WinHandle { raw: INVALID_HANDLE_RAW }
+    }
+    let name_w = utf16_nul(plan.pipe_name.clone())
+    defer keep(name_w.clone())
+    let raw: u64 = INVALID_HANDLE_RAW
+    let ok = ParentShim.create_parent_pipe(
+        name_w,
+        plan.open_mode,
+        plan.pipe_mode,
+        plan.max_instances,
+        plan.out_buffer,
+        plan.in_buffer,
+        mut raw,
+        mut win32_error,
+    )
+    if ok == 0 {
+        return WinHandle { raw: INVALID_HANDLE_RAW }
+    }
+    WinHandle { raw }
+}
+
+pub fn launch_helper(
+    exe_path: str,
+    parameters: str,
+    mut win32_error: u32,
+) -> u32 needs { ParentShim } {
+    if !std.os.windows() {
+        win32_error = 120u32
+        return 0u32
+    }
+    if !valid_exe_path(exe_path.clone()) {
+        win32_error = 87u32 // ERROR_INVALID_PARAMETER-shaped
+        return 0u32
+    }
+    let file_w = utf16_nul(exe_path)
+    let params_w = utf16_nul(parameters)
+    defer keep(file_w.clone())
+    defer keep(params_w.clone())
+    let pid: u32 = 0
+    let ok = ParentShim.shell_execute_runas(file_w, params_w, mut pid, mut win32_error)
+    if ok == 0 { return 0u32 }
+    pid
+}
+
+// Smoke entry for the spike package main(); integration drives
+// ParentSession outcomes from the app's --fast path. Running
+// the real sequence here would pop UAC on a CI runner, which must
+// never happen. Off-Windows every wrapper refuses before any FFI call.
+pub fn parent_smoke() -> u8 needs { ParentKernel32, ParentShim } {
+    let err: u32 = 0
+    let pid = launch_helper("C:\\faisladisk.exe", "--elevated-helper", mut err)
+    if pid != 0u32 { return 1u8 }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure logic only, runnable on Linux.
+// ---------------------------------------------------------------------------
+
+fn test_nonce() -> Vec<u8> {
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 255u8]
+}
+
+test "plan binds pipe, parameters and pipe flags" {
+    match parent_plan(test_nonce(), "12345678-1234-1234-1234-123456789abc") {
+        .Some(plan) => {
+            assert plan.pipe_name
+                == "\\\\.\\pipe\\faisladisk-mft-000102030405060708090a0b0c0d0eff"
+            assert plan.parameters
+                == "--elevated-helper --pipe \\\\.\\pipe\\faisladisk-mft-000102030405060708090a0b0c0d0eff --volume 12345678-1234-1234-1234-123456789abc --nonce 000102030405060708090a0b0c0d0eff --mode mft"
+            assert plan.open_mode
+                == (PIPE_ACCESS_INBOUND
+                    | FILE_FLAG_FIRST_PIPE_INSTANCE
+                    | FILE_FLAG_OVERLAPPED)
+            assert plan.max_instances == 1u32
+            assert plan.out_buffer == 0u32
+            assert plan.in_buffer == 1_048_576u32
+        }
+        .None => assert false
+    }
+    // Bad GUID / degenerate nonce never produce a plan.
+    match parent_plan(test_nonce(), "{12345678-1234-1234-1234-123456789abc}") {
+        .Some(_) => assert false
+        .None => {}
+    }
+    match parent_plan(
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        "12345678-1234-1234-1234-123456789abc",
+    ) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    assert !nonce_plausible([7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8])
+    assert nonce_plausible(test_nonce())
+}
+
+test "exe path validation" {
+    assert valid_exe_path("C:\\Users\\Zefi\\Downloads\\faisladisk.exe")
+    assert valid_exe_path("D:\\Program Files\\FaislaDisk\\faisladisk.EXE")
+    assert !valid_exe_path("faisladisk.exe") // argv[0]-shaped, not absolute
+    assert !valid_exe_path("\\\\server\\share\\faisladisk.exe") // UNC refused
+    assert !valid_exe_path("C:\\faisladisk.dll")
+    assert !valid_exe_path("C:\\\"faisladisk\".exe")
+}
+
+test "happy path session reaches done with real progress" {
+    let s = session_new()
+    session_pipe_created(mut s, true)
+    assert s.state == STATE_PIPE_CREATED
+    session_launched(mut s, 4242u32, 0u32, 1000)
+    assert s.state == STATE_AWAITING_CONNECT
+    session_connected(mut s, true, 0u32, 4242u32, 1500)
+    assert s.state == STATE_AUTHENTICATING
+    session_hello(mut s, true, 4242u32, 1600)
+    assert s.state == STATE_STREAMING
+    match session_progress_permille(s.clone()) {
+        .Some(_) => assert false // no total yet, no fake percentage
+        .None => {}
+    }
+    session_volume_info(mut s, 10000, 1700)
+    session_chunk(mut s, 4096, 2000)
+    session_chunk(mut s, 4096, 2300)
+    match session_progress_permille(s.clone()) {
+        .Some(p) => assert p == 819
+        .None => assert false
+    }
+    session_chunk(mut s, 1808, 2600)
+    session_end(mut s)
+    assert s.state == STATE_DONE
+    assert s.reason == REASON_NONE
+    assert !retry_allowed(s.clone())
+    assert cleanup_actions(s.clone()).len() == 4
+}
+
+test "uac decline and launch failure fall back distinctly" {
+    let s = session_new()
+    session_pipe_created(mut s, true)
+    session_launched(mut s, 0u32, ERROR_CANCELLED, 1000)
+    assert s.state == STATE_FALLBACK
+    assert s.reason == REASON_UAC_DECLINED
+    assert fallback_locale_key(s.reason) == "error.fast_declined"
+    assert !retry_allowed(s.clone())
+
+    let s2 = session_new()
+    session_pipe_created(mut s2, false)
+    assert s2.reason == REASON_PIPE_CREATE_FAILED
+    assert fallback_locale_key(s2.reason) == "error.fast_unavailable"
+
+    let s3 = session_new()
+    assert cleanup_actions(s3.clone()).len() == 0 // nothing created yet
+}
+
+test "pid mismatch and bad hello never reach streaming" {
+    let s = session_new()
+    session_pipe_created(mut s, true)
+    session_launched(mut s, 4242u32, 0u32, 1000)
+    // Same-user impostor connected first with a different PID.
+    session_connected(mut s, true, 0u32, 9999u32, 1100)
+    assert s.state == STATE_FALLBACK
+    assert s.reason == REASON_PID_MISMATCH
+
+    // ERROR_PIPE_CONNECTED is success; HELLO pid must still match.
+    let s2 = session_new()
+    session_pipe_created(mut s2, true)
+    session_launched(mut s2, 4242u32, 0u32, 1000)
+    session_connected(mut s2, false, ERROR_PIPE_CONNECTED, 4242u32, 1100)
+    assert s2.state == STATE_AUTHENTICATING
+    session_hello(mut s2, true, 1111u32, 1200)
+    assert s2.reason == REASON_HELLO_INVALID
+}
+
+test "watchdog fires on connect and frame silence, not early" {
+    let s = session_new()
+    session_pipe_created(mut s, true)
+    session_launched(mut s, 4242u32, 0u32, 1000)
+    session_tick(mut s, 1000 + CONNECT_TIMEOUT_MS)
+    assert s.state == STATE_AWAITING_CONNECT // boundary: not yet
+    session_tick(mut s, 1000 + CONNECT_TIMEOUT_MS + 1)
+    assert s.reason == REASON_CONNECT_TIMEOUT
+
+    let s2 = session_new()
+    session_pipe_created(mut s2, true)
+    session_launched(mut s2, 4242u32, 0u32, 0)
+    session_connected(mut s2, true, 0u32, 4242u32, 100)
+    session_hello(mut s2, true, 4242u32, 200)
+    session_chunk(mut s2, 4096, 5000)
+    session_tick(mut s2, 5000 + FRAME_TIMEOUT_MS)
+    assert s2.state == STATE_STREAMING
+    session_tick(mut s2, 5000 + FRAME_TIMEOUT_MS + 1)
+    assert s2.reason == REASON_FRAME_TIMEOUT
+
+    // Clock anomaly (now < reference) never fires the watchdog.
+    let s3 = session_new()
+    session_pipe_created(mut s3, true)
+    session_launched(mut s3, 4242u32, 0u32, 100000)
+    session_tick(mut s3, 5)
+    assert s3.state == STATE_AWAITING_CONNECT
+}
+
+test "helper error mapping and incomplete stream" {
+    let s = session_new()
+    session_pipe_created(mut s, true)
+    session_launched(mut s, 4242u32, 0u32, 0)
+    session_connected(mut s, true, 0u32, 4242u32, 10)
+    session_hello(mut s, true, 4242u32, 20)
+    session_helper_error(mut s, 2u32, ERROR_ACCESS_DENIED)
+    assert s.reason == REASON_NEEDS_ADMIN
+    assert fallback_locale_key(s.reason) == "error.fast_needs_admin"
+
+    let s2 = session_new()
+    session_pipe_created(mut s2, true)
+    session_launched(mut s2, 4242u32, 0u32, 0)
+    session_connected(mut s2, true, 0u32, 4242u32, 10)
+    session_hello(mut s2, true, 4242u32, 20)
+    session_helper_error(mut s2, 3u32, 1u32)
+    assert s2.reason == REASON_NOT_NTFS
+    assert fallback_locale_key(s2.reason) == "error.fast_not_ntfs"
+
+    // EOF before END and short END both discard to walk.
+    let s3 = session_new()
+    session_pipe_created(mut s3, true)
+    session_launched(mut s3, 4242u32, 0u32, 0)
+    session_connected(mut s3, true, 0u32, 4242u32, 10)
+    session_hello(mut s3, true, 4242u32, 20)
+    session_volume_info(mut s3, 10000, 30)
+    session_chunk(mut s3, 4096, 40)
+    session_read_eof(mut s3)
+    assert s3.reason == REASON_INCOMPLETE_STREAM
+
+    let s4 = session_new()
+    session_pipe_created(mut s4, true)
+    session_launched(mut s4, 4242u32, 0u32, 0)
+    session_connected(mut s4, true, 0u32, 4242u32, 10)
+    session_hello(mut s4, true, 4242u32, 20)
+    session_volume_info(mut s4, 10000, 30)
+    session_chunk(mut s4, 4096, 40)
+    session_end(mut s4)
+    assert s4.reason == REASON_INCOMPLETE_STREAM
+}
+
+test "cancel and terminal states are sticky" {
+    let s = session_new()
+    session_pipe_created(mut s, true)
+    session_launched(mut s, 4242u32, 0u32, 0)
+    session_cancel(mut s)
+    assert s.reason == REASON_CANCELLED
+    // Late outcomes cannot resurrect a fallen-back session.
+    session_connected(mut s, true, 0u32, 4242u32, 10)
+    assert s.state == STATE_FALLBACK
+    session_tick(mut s, 999999)
+    assert s.reason == REASON_CANCELLED
+    // Cleanup still closes the pipe — that is the helper's stop signal.
+    let actions = cleanup_actions(s.clone())
+    assert actions[2] == CLEANUP_CLOSE_PIPE
+}

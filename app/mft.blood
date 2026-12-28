@@ -1,0 +1,1604 @@
+namespace faisladisk
+
+// FaislaDisk MFT engine (Sprint 7 Lane A): NTFS $MFT FILE-record parser
+// (spikes/mft-blood, Sprint 6) merged with the parent-ref tree builder
+// (spikes/mft-tree, Sprint 7), adapted field-for-field onto the parser's
+// MftRecord (TreeRecord.allocated -> total_allocated, .logical ->
+// total_logical, .attrs -> $FILE_NAME file_attributes, which the parser
+// surfaces as MftName.dos_flags; see mft_record_attrs). Sibling file in
+// package faisladisk, same namespace as main.blood / walk.blood; public
+// names are Mft*/mft_* prefixed. WalkEntry/WalkDirTotal come from
+// walk.blood (same namespace, unqualified).
+//
+// Public API (exactly):
+//   pub struct MftSummary / MftRecord / MftName / MftStream
+//   pub fn mft_parse_chunk(buf, record_size, first_record) -> Vec<MftRecord>
+//   pub fn mft_build(records, root_components, root_path, top_n) -> MftSummary
+// Everything else (skip codes, attribute types, single-record parse,
+// runlist decode) is private; skip-code values are documented here so
+// callers can still read MftRecord.skip numerically:
+//   0 none, 1 empty, 2 bad signature (incl. BAAD), 3 truncated,
+//   4 fixup mismatch, 5 not in use (deleted), 6 corrupt.
+//
+// Parser: pure byte-offset parsing, bounds-checked, never panics on
+// untrusted input; corrupt/truncated/deleted/BAAD records return a skip
+// code and are counted by mft_build. Allocated counted once per record
+// (hardlink-safe), only lowest-VCN=0 $DATA/$INDEX_ALLOCATION extents;
+// resident = 0. Reparse = leaf + tag. Names stay UTF-16 units in
+// MftRecord; mft_build decodes lossy for paths.
+//
+// Tree builder semantics mirror walk.blood WalkSummary for parity:
+// canonical names only (DOS alias dropped when a Win32/POSIX name exists
+// in the same parent; "." root name dropped), hardlink apparent per
+// link / unique per record, reparse leaves (allocated counts, logical
+// does not; symlinks = symlink tag only; cloud placeholders via recall
+// attr bits), folder subtree totals incl. own + descendant dir index
+// allocation, root excluded from top_folders, largest size-desc with
+// path tie-break, top_n capped at 1000 like walk. NTFS metadata records
+// (< 16 except root 5) excluded (a walk never sees $MFT/$LogFile);
+// extension / not-ok / duplicate records skipped + counted (extension
+// allocated must be merged into the base record by the caller;
+// attr_list_records is surfaced so integration can warn/fall back).
+// Orphan/cycle/outside links are counted in skipped where the spike
+// counted them (cycle + orphan), never recursed forever. `others` is
+// always 0: every in-tree MFT leaf is a file or a reparse point.
+// Cost O(records + links * depth); reverse-depth aggregation is a later
+// optimisation, semantics identical.
+
+const MFT_SKIP_NONE: u32 = 0u32
+const MFT_SKIP_EMPTY: u32 = 1u32
+const MFT_SKIP_BAD_SIG: u32 = 2u32
+const MFT_SKIP_TRUNCATED: u32 = 3u32
+const MFT_SKIP_FIXUP: u32 = 4u32
+const MFT_SKIP_NOT_IN_USE: u32 = 5u32
+const MFT_SKIP_CORRUPT: u32 = 6u32
+
+const MFT_AT_ATTR_LIST: u32 = 0x20u32
+const MFT_AT_FILE_NAME: u32 = 0x30u32
+const MFT_AT_DATA: u32 = 0x80u32
+const MFT_AT_INDEX_ALLOC: u32 = 0xA0u32
+const MFT_AT_REPARSE: u32 = 0xC0u32
+const MFT_AT_END: u32 = 0xFFFF_FFFFu32
+const MFT_NS_DOS: u32 = 2u32
+
+pub struct MftName {
+    pub name_utf16: Vec<u16>
+    pub parent_record: u64
+    pub ns: u32
+    pub dos_flags: u32
+    pub reparse_tag: u32
+}
+
+pub struct MftStream {
+    pub attr_type: u32
+    pub name_utf16: Vec<u16>
+    pub resident: bool
+    pub allocated: u64
+    pub real: u64
+    pub lowest_vcn: u64
+    pub flags: u32
+    pub run_count: u64
+    pub sparse_runs: u64
+}
+
+pub struct MftRecord {
+    pub ok: bool = true
+    pub skip: u32 = 0u32
+    pub record_number: u64 = 0
+    pub sequence: u32 = 0u32
+    pub link_count: u32 = 0u32
+    pub is_directory: bool = false
+    pub is_extension: bool = false
+    pub base_record: u64 = 0
+    pub has_attr_list: bool = false
+    pub names: Vec<MftName> = []
+    pub streams: Vec<MftStream> = []
+    pub reparse_tag: u32 = 0u32
+    pub total_allocated: u64 = 0
+    pub total_logical: u64 = 0
+    pub diagnostics: u64 = 0
+}
+
+fn mft_empty_record(skip: u32) -> MftRecord {
+    MftRecord {
+        ok: false, skip: skip, record_number: 0, sequence: 0, link_count: 0,
+        is_directory: false, is_extension: false, base_record: 0,
+        has_attr_list: false, names: [], streams: [], reparse_tag: 0u32,
+        total_allocated: 0, total_logical: 0, diagnostics: 0,
+    }
+}
+
+fn mft_rd_u16(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() | (buf[off + 1].to_u32() << 8u32)
+}
+fn mft_rd_u32(buf: [u8], off: u64) -> u32 {
+    mft_rd_u16(buf, off) | (mft_rd_u16(buf, off + 2) << 16u32)
+}
+fn mft_rd_u64(buf: [u8], off: u64) -> u64 {
+    mft_rd_u32(buf, off).to_u64() | (mft_rd_u32(buf, off + 4).to_u64() << 32u64)
+}
+fn mft_utf16_at(buf: [u8], off: u64, units: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < units {
+        out.push(buf[off + i * 2].to_u16() | (buf[off + i * 2 + 1].to_u16() << 8u16))
+        i = i + 1
+    }
+    out
+}
+fn mft_names_equal(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Runlist decode: returns (runs, sparse_runs, ok). Signed LCN deltas,
+// sparse hole = offset size 0. Malformed => ok=false, never panic.
+fn mft_decode_runlist(data: [u8]) -> (u64, u64, bool) {
+    let pos: u64 = 0
+    let lcn: i64 = 0
+    let runs: u64 = 0
+    let sparse: u64 = 0
+    while true {
+        if pos >= data.len() { return (runs, sparse, false) }
+        let header = data[pos].to_u64()
+        pos = pos + 1
+        if header == 0 { return (runs, sparse, true) }
+        let len_size = header & 0xFu64
+        let off_size = (header >> 4u64) & 0xFu64
+        if len_size == 0 || len_size > 8 || off_size > 8 {
+            return (runs, sparse, false)
+        }
+        if pos + len_size + off_size > data.len() { return (runs, sparse, false) }
+        let length: u64 = 0
+        let i: u64 = 0
+        while i < len_size {
+            length = length | (data[pos + i].to_u64() << (i * 8))
+            i = i + 1
+        }
+        pos = pos + len_size
+        if length == 0 { return (runs, sparse, false) }
+        if off_size == 0 {
+            sparse = sparse + 1
+        } else {
+            let delta: i64 = 0
+            let j: u64 = 0
+            while j < off_size {
+                delta = delta | (data[pos + j].to_i64() << (j * 8).to_i64())
+                j = j + 1
+            }
+            // sign-extend from off_size bytes
+            if data[pos + off_size - 1] & 0x80u8 != 0u8 {
+                delta = delta - (1i64 << (off_size * 8).to_i64())
+            }
+            pos = pos + off_size
+            lcn = lcn + delta
+            if lcn < 0 { return (runs, sparse, false) }
+        }
+        runs = runs + 1
+    }
+    (runs, sparse, false)
+}
+
+// Apply fixup in place on a mutable copy. Returns skip code (0 = ok).
+fn mft_apply_fixup(mut buf: Vec<u8>, sector: u64) -> u32 {
+    if sector == 0 || sector & (sector - 1) != 0 { return MFT_SKIP_CORRUPT }
+    if buf.len() < sector || buf.len() % sector != 0 { return MFT_SKIP_TRUNCATED }
+    let usa_off = mft_rd_u16(buf, 4).to_u64()
+    let usa_count = mft_rd_u16(buf, 6).to_u64()
+    if usa_count != buf.len() / sector + 1 { return MFT_SKIP_FIXUP }
+    if usa_off + usa_count * 2 > buf.len() { return MFT_SKIP_FIXUP }
+    let usn = mft_rd_u16(buf, usa_off)
+    let i: u64 = 0
+    while i + 1 < usa_count {
+        let tail = (i + 1) * sector - 2
+        if mft_rd_u16(buf, tail) != usn { return MFT_SKIP_FIXUP }
+        let orig = mft_rd_u16(buf, usa_off + 2 + i * 2)
+        buf[tail] = (orig & 0xFFu32).to_u8()
+        buf[tail + 1] = ((orig >> 8u32) & 0xFFu32).to_u8()
+        i = i + 1
+    }
+    MFT_SKIP_NONE
+}
+
+fn mft_parse_record(raw: [u8], sector: u64) -> MftRecord {
+    let all_zero = true
+    let z: u64 = 0
+    while z < raw.len() {
+        if raw[z] != 0u8 { all_zero = false }
+        z = z + 1
+    }
+    if raw.len() == 0 || all_zero { return mft_empty_record(MFT_SKIP_EMPTY) }
+    if raw.len() < 48 { return mft_empty_record(MFT_SKIP_TRUNCATED) }
+    // "FILE"
+    if raw[0] != 0x46u8 || raw[1] != 0x49u8 || raw[2] != 0x4Cu8 || raw[3] != 0x45u8 {
+        return mft_empty_record(MFT_SKIP_BAD_SIG)
+    }
+    if sector == 0 || raw.len() < sector || raw.len() % sector != 0 {
+        return mft_empty_record(MFT_SKIP_TRUNCATED)
+    }
+    let buf: Vec<u8> = []
+    let c: u64 = 0
+    while c < raw.len() { buf.push(raw[c]); c = c + 1 }
+    let fix = mft_apply_fixup(mut buf, sector)
+    if fix != MFT_SKIP_NONE { return mft_empty_record(fix) }
+
+    let rec = mft_empty_record(MFT_SKIP_NONE)
+    rec.ok = true
+    rec.sequence = mft_rd_u16(buf, 16)
+    rec.link_count = mft_rd_u16(buf, 18)
+    let attrs_off = mft_rd_u16(buf, 20).to_u64()
+    let flags = mft_rd_u16(buf, 22)
+    rec.is_directory = flags & 2u32 != 0u32
+    let bytes_used = mft_rd_u32(buf, 24).to_u64()
+    let base_ref = mft_rd_u64(buf, 32)
+    rec.base_record = base_ref & 0x0000_FFFF_FFFF_FFFFu64
+    rec.is_extension = base_ref != 0
+    rec.record_number = mft_rd_u32(buf, 44).to_u64()
+    if flags & 1u32 == 0u32 { return mft_empty_record(MFT_SKIP_NOT_IN_USE) }
+
+    let limit = if bytes_used > 0 && bytes_used <= buf.len() {
+        bytes_used
+    } else {
+        buf.len()
+    }
+    if attrs_off < 40 || attrs_off >= limit { return mft_empty_record(MFT_SKIP_CORRUPT) }
+
+    // (type,name) extents already counted for allocated: parallel vecs
+    let seen_types: Vec<u32> = []
+    let seen_names: Vec<Vec<u16>> = []
+    let pos = attrs_off
+    while pos + 8 <= limit {
+        let atype = mft_rd_u32(buf, pos)
+        if atype == MFT_AT_END { break }
+        let alen = mft_rd_u32(buf, pos + 4).to_u64()
+        if alen < 16 || alen % 8 != 0 || pos + alen > limit {
+            rec.diagnostics = rec.diagnostics + 1
+            break
+        }
+        mft_parse_attr(mut rec, buf, pos, atype, alen, mut seen_types, mut seen_names)
+        pos = pos + alen
+    }
+    // totals
+    let s: u64 = 0
+    while s < rec.streams.len() {
+        let st = rec.streams[s]
+        if !st.resident && st.lowest_vcn == 0
+            && (st.attr_type == MFT_AT_DATA || st.attr_type == MFT_AT_INDEX_ALLOC) {
+            // counted only if first extent (seen list contains it once;
+            // duplicates were flagged and excluded via allocated=0 marker
+            // is not used — instead check no earlier identical stream)
+            let dup = false
+            let q: u64 = 0
+            while q < s {
+                let o = rec.streams[q]
+                if o.attr_type == st.attr_type && o.lowest_vcn == 0 && !o.resident
+                    && mft_names_equal(o.name_utf16, st.name_utf16) {
+                    dup = true
+                }
+                q = q + 1
+            }
+            if !dup { rec.total_allocated = rec.total_allocated + st.allocated }
+        }
+        s = s + 1
+    }
+    let t: u64 = 0
+    while t < rec.streams.len() {
+        let st = rec.streams[t]
+        if st.attr_type == MFT_AT_DATA && st.name_utf16.len() == 0 && st.lowest_vcn == 0 {
+            rec.total_logical = st.real
+            break
+        }
+        t = t + 1
+    }
+    if rec.reparse_tag == 0u32 {
+        let n: u64 = 0
+        while n < rec.names.len() {
+            let nm = rec.names[n]
+            if nm.dos_flags & 0x400u32 != 0u32 && nm.reparse_tag != 0u32 {
+                rec.reparse_tag = nm.reparse_tag
+                break
+            }
+            n = n + 1
+        }
+    }
+    rec
+}
+
+fn mft_parse_attr(
+    mut rec: MftRecord,
+    buf: [u8],
+    pos: u64,
+    atype: u32,
+    alen: u64,
+    mut seen_types: Vec<u32>,
+    mut seen_names: Vec<Vec<u16>>,
+) {
+    let non_res = buf[pos + 8] != 0u8
+    let name_len = buf[pos + 9].to_u64()
+    let name_off = mft_rd_u16(buf, pos + 10).to_u64()
+    let aflags = mft_rd_u16(buf, pos + 12)
+    let aname: Vec<u16> = []
+    if name_len > 0 {
+        if name_off + name_len * 2 > alen {
+            rec.diagnostics = rec.diagnostics + 1
+            return
+        }
+        aname = mft_utf16_at(buf, pos + name_off, name_len)
+    }
+    if atype == MFT_AT_ATTR_LIST {
+        rec.has_attr_list = true
+        return
+    }
+    if !non_res {
+        if alen < 24 { rec.diagnostics = rec.diagnostics + 1; return }
+        let vlen = mft_rd_u32(buf, pos + 16).to_u64()
+        let voff = mft_rd_u16(buf, pos + 20).to_u64()
+        if voff + vlen > alen { rec.diagnostics = rec.diagnostics + 1; return }
+        let v = pos + voff
+        if atype == MFT_AT_FILE_NAME {
+            if vlen < 66 { rec.diagnostics = rec.diagnostics + 1; return }
+            let units = buf[v + 64].to_u64()
+            let avail = (vlen - 66) / 2
+            let take = if units < avail { units } else { avail }
+            rec.names.push(MftName {
+                name_utf16: mft_utf16_at(buf, v + 66, take),
+                parent_record: mft_rd_u64(buf, v) & 0x0000_FFFF_FFFF_FFFFu64,
+                ns: buf[v + 65].to_u32(),
+                dos_flags: mft_rd_u32(buf, v + 56),
+                reparse_tag: mft_rd_u32(buf, v + 60),
+            })
+        } else if atype == MFT_AT_REPARSE {
+            if vlen >= 4 { rec.reparse_tag = mft_rd_u32(buf, v) }
+            else { rec.diagnostics = rec.diagnostics + 1 }
+        } else if atype == MFT_AT_DATA || atype == MFT_AT_INDEX_ALLOC {
+            rec.streams.push(MftStream {
+                attr_type: atype, name_utf16: aname, resident: true,
+                allocated: 0, real: vlen, lowest_vcn: 0, flags: aflags,
+                run_count: 0, sparse_runs: 0,
+            })
+        }
+        return
+    }
+    // non-resident
+    if alen < 64 { rec.diagnostics = rec.diagnostics + 1; return }
+    let lowest = mft_rd_u64(buf, pos + 16)
+    let run_off = mft_rd_u16(buf, pos + 32).to_u64()
+    if run_off >= alen { rec.diagnostics = rec.diagnostics + 1; return }
+    let rl: Vec<u8> = []
+    let i: u64 = 0
+    while pos + run_off + i < pos + alen {
+        rl.push(buf[pos + run_off + i])
+        i = i + 1
+    }
+    let (runs, sparse, rok) = mft_decode_runlist(rl)
+    if !rok { rec.diagnostics = rec.diagnostics + 1 }
+    if atype == MFT_AT_DATA || atype == MFT_AT_INDEX_ALLOC {
+        if lowest == 0 {
+            let dup = false
+            let q: u64 = 0
+            while q < seen_types.len() {
+                if seen_types[q] == atype && mft_names_equal(seen_names[q], aname) {
+                    dup = true
+                }
+                q = q + 1
+            }
+            if dup { rec.diagnostics = rec.diagnostics + 1 }
+            seen_types.push(atype)
+            seen_names.push(aname.clone())
+        }
+        rec.streams.push(MftStream {
+            attr_type: atype, name_utf16: aname, resident: false,
+            allocated: mft_rd_u64(buf, pos + 40), real: mft_rd_u64(buf, pos + 48),
+            lowest_vcn: lowest, flags: aflags,
+            run_count: runs, sparse_runs: sparse,
+        })
+    }
+}
+
+// Canonical names: drop DOS alias when Win32/POSIX name exists same parent.
+fn mft_canonical_name_count(rec: MftRecord) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < rec.names.len() {
+        let n = rec.names[i]
+        let drop = false
+        if n.ns == MFT_NS_DOS {
+            let j: u64 = 0
+            while j < rec.names.len() {
+                let o = rec.names[j]
+                if o.ns != MFT_NS_DOS && o.parent_record == n.parent_record {
+                    drop = true
+                }
+                j = j + 1
+            }
+        }
+        if !drop { count = count + 1 }
+        i = i + 1
+    }
+    count
+}
+
+
+// Sector size for fixup: the USA is self-describing (usa_count - 1
+// sectors per record), so 512 B and 4Kn volumes both parse without a
+// boot-sector parameter. Anything implausible falls back to 512, which
+// the fixup check then rejects as a skip, never a panic.
+fn mft_sector_size(raw: [u8], record_size: u64) -> u64 {
+    if raw.len() >= 8
+        && raw[0] == 0x46u8 && raw[1] == 0x49u8 && raw[2] == 0x4Cu8 && raw[3] == 0x45u8 {
+        let usa_count = mft_rd_u16(raw, 6).to_u64()
+        if usa_count >= 2 {
+            let sectors = usa_count - 1
+            if record_size % sectors == 0 {
+                let sector = record_size / sectors
+                if sector >= 128 && sector & (sector - 1) == 0 {
+                    return sector
+                }
+            }
+        }
+    }
+    512
+}
+
+// Parse a record-aligned $MFT chunk: floor(len / record_size) records,
+// a partial tail is ignored and counted nowhere. Every full record is
+// returned, including skipped ones (ok=false + skip code), so callers
+// can account records_seen / skipped exactly. record_number is the
+// record's position in $MFT (first_record + index) -- authoritative for
+// parent refs, and set even for skipped records whose header field is
+// absent or zero. record_size == 0 returns no records.
+pub fn mft_parse_chunk(buf: Vec<u8>, record_size: u64, first_record: u64) -> Vec<MftRecord> {
+    let out: Vec<MftRecord> = []
+    if record_size == 0 {
+        return out
+    }
+    let count = buf.len() / record_size
+    let i: u64 = 0
+    while i < count {
+        let off = i * record_size
+        let raw: Vec<u8> = []
+        let j: u64 = 0
+        while j < record_size {
+            raw.push(buf[off + j])
+            j = j + 1
+        }
+        let rec = mft_parse_record(raw, mft_sector_size(raw, record_size))
+        rec.record_number = first_record + i
+        out.push(rec)
+        i = i + 1
+    }
+    out
+}
+
+// $FILE_NAME file_attributes (TreeRecord.attrs in the spike), surfaced
+// by the parser as MftName.dos_flags; OR across names (hardlinks share
+// attributes, DOS/Win32 names of one record agree in practice).
+fn mft_record_attrs(rec: MftRecord) -> u32 {
+    let attrs: u32 = 0u32
+    for name in rec.names {
+        attrs = attrs | name.dos_flags
+    }
+    attrs
+}
+
+fn mft_fold_unit(u: u16) -> u16 {
+    if u >= 0x41u16 && u <= 0x5Au16 {
+        return u + 32u16
+    }
+    // Latin-1 supplement capitals (except multiplication sign).
+    if u >= 0xC0u16 && u <= 0xDEu16 && u != 0xD7u16 {
+        return u + 32u16
+    }
+    u
+}
+
+fn mft_name_matches(name: [u16], want: [u16], folded: bool) -> bool {
+    if name.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let a = if folded { mft_fold_unit(name[i]) } else { name[i] }
+        let b = if folded { mft_fold_unit(want[i]) } else { want[i] }
+        if a != b {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Canonical-name test shared by link building and root resolution:
+// "." is not a link; a DOS alias is dropped when a Win32/POSIX name
+// exists in the same parent.
+fn mft_name_is_canonical(rec: MftRecord, name: MftName) -> bool {
+    if mft_is_dot(name.name_utf16) {
+        return false
+    }
+    if name.ns == MFT_NS_DOS && mft_has_non_dos_sibling(rec, name.parent_record) {
+        return false
+    }
+    true
+}
+
+// Resolve root_components from the volume root (record 5) by canonical
+// names, Win32 case-insensitively (exact-case match preferred when
+// POSIX case variants coexist). Empty / "." components are ignored, so
+// [] (or ["", "."]) is the volume root. Only indexed records resolve:
+// system records (< 16 except 5), extension and not-ok records are
+// "not found". Returns (record_number, found); found=true with a file
+// or reparse target is left for mft_build to reject as ok=false.
+fn mft_resolve_root(mut b: MftBuilder, records: Vec<MftRecord>, root_components: Vec<str>) -> (u64, bool) {
+    let current = MFT_VOLUME_ROOT_RECORD
+    let c: u64 = 0
+    while c < root_components.len() {
+        let comp = root_components[c]
+        c = c + 1
+        if comp == "" || comp == "." {
+            continue
+        }
+        let want = std.utf16.utf8_to_utf16(comp)
+        let found: u64 = 0
+        let have = false
+        // Pass 0 exact case, pass 1 folded.
+        let pass: u64 = 0
+        while pass < 2 && !have {
+            let i: u64 = 0
+            while i < records.len() && !have {
+                let rec = records[i]
+                match b.index.get_cloned(rec.record_number) {
+                    .Some(idx) => {
+                        if idx == i {
+                            for name in rec.names {
+                                if name.parent_record == current
+                                    && mft_name_is_canonical(rec, name)
+                                    && mft_name_matches(name.name_utf16, want, pass == 1) {
+                                    found = rec.record_number
+                                    have = true
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                i = i + 1
+            }
+            pass = pass + 1
+        }
+        if !have {
+            return (0, false)
+        }
+        current = found
+        // An intermediate component must be a real directory to descend.
+        let more = false
+        let k = c
+        while k < root_components.len() {
+            if root_components[k] != "" && root_components[k] != "." {
+                more = true
+            }
+            k = k + 1
+        }
+        if more {
+            match b.index.get_cloned(current) {
+                .Some(idx) => {
+                    let rec = records[idx]
+                    if !rec.is_directory || rec.reparse_tag != 0u32 {
+                        return (0, false)
+                    }
+                }
+                .None => { return (0, false) }
+            }
+        }
+    }
+    (current, true)
+}
+
+const MFT_NS_POSIX: u32 = 0u32
+const MFT_NS_WIN32: u32 = 1u32
+const MFT_NS_WIN32_DOS: u32 = 3u32
+
+const MFT_TAG_SYMLINK: u32 = 0xA000_000Cu32
+const MFT_ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000u32
+const MFT_ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000u32
+
+const MFT_VOLUME_ROOT_RECORD: u64 = 5
+
+// Directory resolution states.
+const MFT_ST_IN: u64 = 1
+const MFT_ST_OUTSIDE: u64 = 2
+const MFT_ST_ORPHAN: u64 = 3
+const MFT_ST_CYCLE: u64 = 4
+
+
+// WalkSummary-shaped result (fields mirrored from walk.blood, minus
+// elapsed_ms / types / search_* which are walk-only) + MFT diagnostics.
+// allocated_source is always "mft" (set by mft_build, incl. failures).
+pub struct MftSummary {
+    pub root: str
+    pub ok: bool
+    pub files: u64 = 0
+    pub unique_files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub others: u64 = 0
+    pub skipped: u64 = 0
+    pub zero_byte_files: u64 = 0
+    pub hardlink_aliases: u64 = 0
+    pub apparent_bytes: u64 = 0
+    pub unique_bytes: u64 = 0
+    pub largest: Vec<WalkEntry> = []
+    pub top_folders: Vec<WalkDirTotal> = []
+    pub apparent_allocated: u64 = 0
+    pub unique_allocated: u64 = 0
+    pub dir_allocated: u64 = 0
+    pub reparse_leaves: u64 = 0
+    pub cloud_placeholders: u64 = 0
+    pub allocated_source: str = "mft"
+    // Diagnostics (not in WalkSummary).
+    pub attr_list_records: u64 = 0
+    pub records_seen: u64 = 0
+    pub root_found: bool = false
+}
+
+struct MftLink {
+    rec_idx: u64
+    parent_record: u64
+    name: str
+}
+
+struct MftBuilder {
+    index: std.Map<u64, u64>
+    links: Vec<MftLink> = []
+    primary: std.Map<u64, u64>
+    state_by: std.Map<u64, u64>
+    path_by: std.Map<u64, str>
+    root_record: u64
+    root_path: str
+}
+
+fn mft_is_dot(name: [u16]) -> bool {
+    name.len() == 1 && name[0] == 0x2Eu16
+}
+
+fn mft_join_path(parent: str, name: str) -> str {
+    let bytes = std.bytes.of_str(parent)
+    if bytes.len() == 0 {
+        return name.clone()
+    }
+    let last = bytes[bytes.len() - 1]
+    if last == 92 || last == 47 {
+        return "$parent$name"
+    }
+    "$parent\\$name"
+}
+
+// Resolve a directory record to a state (+ memoised path when IN).
+// Iterative parent-chain walk: no recursion, cycle-safe.
+fn mft_resolve_dir(mut b: MftBuilder, records: Vec<MftRecord>, start: u64) -> u64 {
+    match b.state_by.get_cloned(start) {
+        .Some(st) => { return st }
+        .None => {}
+    }
+    let chain: Vec<u64> = []
+    let cur = start
+    let result = MFT_ST_ORPHAN
+    let base_path = ""
+    let done = false
+    while !done {
+        if cur == b.root_record {
+            result = MFT_ST_IN
+            base_path = b.root_path.clone()
+            done = true
+        } else {
+            match b.state_by.get_cloned(cur) {
+                .Some(st) => {
+                    result = st
+                    match b.path_by.get_cloned(cur) {
+                        .Some(p) => { base_path = p }
+                        .None => {}
+                    }
+                    done = true
+                }
+                .None => {
+                    let in_chain = false
+                    for c in chain {
+                        if c == cur { in_chain = true }
+                    }
+                    if in_chain {
+                        result = MFT_ST_CYCLE
+                        done = true
+                    } else {
+                        match b.index.get_cloned(cur) {
+                            .None => {
+                                result = MFT_ST_ORPHAN
+                                done = true
+                            }
+                            .Some(idx) => {
+                                let rec = records[idx]
+                                if !rec.is_directory || rec.reparse_tag != 0u32 {
+                                    // Parent must be a real directory;
+                                    // a reparse parent is never followed.
+                                    result = MFT_ST_ORPHAN
+                                    done = true
+                                } else {
+                                    match b.primary.get_cloned(cur) {
+                                        .None => {
+                                            // Nameless dir: the volume root
+                                            // itself means the chain left the
+                                            // requested subtree.
+                                            result = if cur == MFT_VOLUME_ROOT_RECORD {
+                                                MFT_ST_OUTSIDE
+                                            } else {
+                                                MFT_ST_ORPHAN
+                                            }
+                                            done = true
+                                        }
+                                        .Some(link_idx) => {
+                                            chain.push(cur)
+                                            cur = b.links[link_idx].parent_record
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if result == MFT_ST_IN {
+        // Unwind: chain[last] hangs directly under base_path.
+        let parent_path = base_path
+        let i = chain.len()
+        while i > 0 {
+            i = i - 1
+            let rec_no = chain[i]
+            match b.primary.get_cloned(rec_no) {
+                .Some(link_idx) => {
+                    let p = mft_join_path(parent_path.clone(), b.links[link_idx].name.clone())
+                    b.path_by.insert(rec_no, p.clone())
+                    b.state_by.insert(rec_no, MFT_ST_IN)
+                    parent_path = p
+                }
+                .None => {
+                    b.state_by.insert(rec_no, MFT_ST_ORPHAN)
+                }
+            }
+        }
+    } else {
+        for rec_no in chain {
+            b.state_by.insert(rec_no, result)
+        }
+        if chain.len() == 0 {
+            b.state_by.insert(start, result)
+        }
+    }
+    result
+}
+
+// State of a link: resolve its parent directory.
+fn mft_link_state(mut b: MftBuilder, records: Vec<MftRecord>, link: MftLink) -> u64 {
+    if link.parent_record == b.root_record {
+        return MFT_ST_IN
+    }
+    mft_resolve_dir(mut b, records, link.parent_record)
+}
+
+fn mft_link_path(mut b: MftBuilder, link: MftLink) -> str {
+    if link.parent_record == b.root_record {
+        return mft_join_path(b.root_path.clone(), link.name.clone())
+    }
+    match b.path_by.get_cloned(link.parent_record) {
+        .Some(p) => mft_join_path(p, link.name.clone()),
+        .None => link.name.clone(),
+    }
+}
+
+// Build the summary for the subtree at root_components (empty = volume
+// root) labelled root_path. Root not found => ok=false, root_found=
+// false (counts gathered so far -- records_seen, skipped,
+// attr_list_records -- are still reported; everything else zero).
+// Root found but not a real directory (file / reparse leaf) =>
+// root_found=true, ok=false; reparse roots are never followed.
+pub fn mft_build(records: Vec<MftRecord>, root_components: Vec<str>, root_path: str, top_n: u64) -> MftSummary {
+    let summary = MftSummary {
+        root: root_path.clone(), ok: false, records_seen: records.len(),
+    }
+    let eff_top = if top_n > 1000 { 1000 } else { top_n }
+    let b = MftBuilder {
+        index: std.Map.new<u64, u64>(),
+        primary: std.Map.new<u64, u64>(),
+        state_by: std.Map.new<u64, u64>(),
+        path_by: std.Map.new<u64, str>(),
+        root_record: MFT_VOLUME_ROOT_RECORD,
+        root_path: root_path.clone(),
+    }
+
+    // Pass 1: index usable records, count the rest.
+    let i: u64 = 0
+    while i < records.len() {
+        let rec = records[i]
+        if !rec.ok {
+            summary.skipped = summary.skipped + 1
+        } else if rec.is_extension {
+            summary.skipped = summary.skipped + 1
+        } else if rec.record_number < 16 && rec.record_number != MFT_VOLUME_ROOT_RECORD {
+            // NTFS metadata: excluded, not skipped (walk never sees it).
+        } else {
+            match b.index.get_cloned(rec.record_number) {
+                .Some(_) => {
+                    summary.skipped = summary.skipped + 1
+                }
+                .None => {
+                    b.index.insert(rec.record_number, i)
+                    if rec.has_attr_list {
+                        summary.attr_list_records = summary.attr_list_records + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Resolve the requested root, then it must exist as a real
+    // directory record (never a reparse leaf).
+    let (root_record, resolved) = mft_resolve_root(mut b, records, root_components)
+    if !resolved {
+        return summary
+    }
+    b.root_record = root_record
+    b.state_by.insert(root_record, MFT_ST_IN)
+    b.path_by.insert(root_record, root_path.clone())
+    match b.index.get_cloned(root_record) {
+        .None => { return summary }
+        .Some(root_idx) => {
+            summary.root_found = true
+            if !records[root_idx].is_directory
+                || records[root_idx].reparse_tag != 0u32 {
+                return summary
+            }
+            summary.ok = true
+            summary.dir_allocated = records[root_idx].total_allocated
+        }
+    }
+
+    // Pass 2: canonical links. DOS alias dropped when a non-DOS name
+    // exists in the same parent; "." dropped (volume-root self name).
+    i = 0
+    while i < records.len() {
+        let rec = records[i]
+        match b.index.get_cloned(rec.record_number) {
+            .Some(idx) => {
+                if idx == i && rec.record_number != root_record {
+                    let n: u64 = 0
+                    while n < rec.names.len() {
+                        let name = rec.names[n]
+                        if mft_is_dot(name.name_utf16) {
+                            // self-reference, not a link
+                        } else if !mft_name_is_canonical(rec, name) {
+                            // DOS alias of a Win32/POSIX name: not a link.
+                        } else {
+                            let link_idx = b.links.len()
+                            b.links.push(MftLink {
+                                rec_idx: i,
+                                parent_record: name.parent_record,
+                                name: std.utf16.utf16_to_utf8_lossy(name.name_utf16.clone()),
+                            })
+                            if rec.is_directory && rec.reparse_tag == 0u32 {
+                                match b.primary.get_cloned(rec.record_number) {
+                                    .None => { b.primary.insert(rec.record_number, link_idx) }
+                                    .Some(_) => {
+                                        // Extra dir name: alias, not
+                                        // re-traversed (pass 3 skips it).
+                                    }
+                                }
+                            }
+                        }
+                        n = n + 1
+                    }
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+
+    // Folder aggregation maps (record -> subtree totals), seeded with
+    // each in-tree dir's own index allocation.
+    let folder_size: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let folder_files: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let folder_alloc: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let in_tree_dirs: Vec<u64> = []
+    i = 0
+    while i < records.len() {
+        let rec = records[i]
+        match b.index.get_cloned(rec.record_number) {
+            .Some(idx) => {
+                if idx == i && rec.is_directory && rec.reparse_tag == 0u32 {
+                    if mft_resolve_dir(mut b, records, rec.record_number) == MFT_ST_IN {
+                        folder_size.insert(rec.record_number, mft_map_or_zero(folder_size, rec.record_number))
+                        folder_files.insert(rec.record_number, mft_map_or_zero(folder_files, rec.record_number))
+                        folder_alloc.insert(rec.record_number,
+                            mft_map_or_zero(folder_alloc, rec.record_number) + rec.total_allocated)
+                        // Own index allocation also rolls up to ancestors
+                        // (walk_finish: folder allocated includes child dirs).
+                        if rec.record_number != root_record {
+                            match b.primary.get_cloned(rec.record_number) {
+                                .Some(link_idx) => {
+                                    mft_accumulate(mut folder_alloc, mut b,
+                                        b.links[link_idx].parent_record, rec.total_allocated)
+                                }
+                                .None => {}
+                            }
+                        }
+                        if rec.record_number != root_record {
+                            summary.dirs = summary.dirs + 1
+                            summary.dir_allocated = summary.dir_allocated + rec.total_allocated
+                            in_tree_dirs.push(rec.record_number)
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+
+    // Pass 3: account every link. Unique totals once per record via a
+    // seen set; apparent totals per link.
+    let seen_unique: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let largest: Vec<WalkEntry> = []
+    for link in b.links {
+        let rec = records[link.rec_idx]
+        // Extra links of a real directory are aliases, not re-traversed
+        // (NTFS dirs are single-link outside junctions, which are reparse).
+        if rec.is_directory && rec.reparse_tag == 0u32 {
+            match b.primary.get_cloned(rec.record_number) {
+                .Some(primary_idx) => {
+                    if b.links[primary_idx].parent_record != link.parent_record
+                        || b.links[primary_idx].name != link.name {
+                        continue
+                    }
+                }
+                .None => { continue }
+            }
+        }
+        let st = mft_link_state(mut b, records, link)
+        if st == MFT_ST_OUTSIDE {
+            // Outside the requested subtree: not counted, not skipped.
+            continue
+        }
+        if st != MFT_ST_IN {
+            // Cycle or orphan chain: counted, never followed.
+            summary.skipped = summary.skipped + 1
+            continue
+        }
+        if rec.is_directory && rec.reparse_tag == 0u32 {
+            continue
+        }
+        let first_for_record = match seen_unique.get_cloned(rec.record_number) {
+            .Some(_) => false,
+            .None => {
+                seen_unique.insert(rec.record_number, 1)
+                true
+            }
+        }
+        if rec.reparse_tag != 0u32 {
+            summary.reparse_leaves = summary.reparse_leaves + 1
+            if rec.reparse_tag == MFT_TAG_SYMLINK {
+                summary.symlinks = summary.symlinks + 1
+            }
+            if mft_record_attrs(rec) & (MFT_ATTR_RECALL_ON_OPEN | MFT_ATTR_RECALL_ON_DATA_ACCESS) != 0u32 {
+                summary.cloud_placeholders = summary.cloud_placeholders + 1
+            }
+            summary.apparent_allocated = summary.apparent_allocated + rec.total_allocated
+            if first_for_record {
+                summary.unique_allocated = summary.unique_allocated + rec.total_allocated
+            }
+            mft_accumulate(mut folder_alloc, mut b, link.parent_record, rec.total_allocated)
+            continue
+        }
+        // Regular file link.
+        summary.files = summary.files + 1
+        if rec.total_logical == 0 {
+            summary.zero_byte_files = summary.zero_byte_files + 1
+        }
+        summary.apparent_bytes = summary.apparent_bytes + rec.total_logical
+        summary.apparent_allocated = summary.apparent_allocated + rec.total_allocated
+        if first_for_record {
+            summary.unique_files = summary.unique_files + 1
+            summary.unique_bytes = summary.unique_bytes + rec.total_logical
+            summary.unique_allocated = summary.unique_allocated + rec.total_allocated
+        } else {
+            summary.hardlink_aliases = summary.hardlink_aliases + 1
+        }
+        largest.push(WalkEntry {
+            path: mft_link_path(mut b, link),
+            size: rec.total_logical,
+            allocated: rec.total_allocated,
+        })
+        mft_accumulate_all(mut folder_size, mut folder_files, mut folder_alloc,
+            mut b, link.parent_record, rec.total_logical, rec.total_allocated)
+    }
+
+    largest.sort_by { (a: WalkEntry, b2: WalkEntry) -> std.Ordering =>
+        match b2.size.cmp(a.size) {
+            .Equal => a.path.cmp(b2.path),
+            other => other,
+        }
+    }
+    for entry in largest {
+        if summary.largest.len() >= eff_top {
+            break
+        }
+        summary.largest.push(entry.clone())
+    }
+
+    let folders: Vec<WalkDirTotal> = []
+    for rec_no in in_tree_dirs {
+        let path = match b.path_by.get_cloned(rec_no) {
+            .Some(p) => p,
+            .None => "",
+        }
+        folders.push(WalkDirTotal {
+            path,
+            size: mft_map_or_zero(folder_size, rec_no),
+            files: mft_map_or_zero(folder_files, rec_no),
+            allocated: mft_map_or_zero(folder_alloc, rec_no),
+        })
+    }
+    folders.sort_by { (a: WalkDirTotal, b2: WalkDirTotal) -> std.Ordering =>
+        match b2.size.cmp(a.size) {
+            .Equal => a.path.cmp(b2.path),
+            other => other,
+        }
+    }
+    for folder in folders {
+        if summary.top_folders.len() >= eff_top {
+            break
+        }
+        summary.top_folders.push(folder.clone())
+    }
+    summary
+}
+
+fn mft_has_non_dos_sibling(rec: MftRecord, parent_record: u64) -> bool {
+    for name in rec.names {
+        if name.ns != MFT_NS_DOS && name.parent_record == parent_record && !mft_is_dot(name.name_utf16) {
+            return true
+        }
+    }
+    false
+}
+
+fn mft_map_or_zero(map: std.Map<u64, u64>, key: u64) -> u64 {
+    match map.get_cloned(key) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+// Add allocated up the ancestor chain (reparse leaf).
+fn mft_accumulate(mut folder_alloc: std.Map<u64, u64>, mut b: MftBuilder,
+              start_parent: u64, allocated: u64) {
+    let cur = start_parent
+    let guard: u64 = 0
+    while guard <= b.links.len() + 2 {
+        guard = guard + 1
+        folder_alloc.insert(cur, mft_map_or_zero(folder_alloc, cur) + allocated)
+        if cur == b.root_record {
+            return
+        }
+        match b.primary.get_cloned(cur) {
+            .Some(link_idx) => { cur = b.links[link_idx].parent_record }
+            .None => { return }
+        }
+    }
+}
+
+// Add a file link's size/count/allocated up the ancestor chain.
+fn mft_accumulate_all(mut folder_size: std.Map<u64, u64>,
+                  mut folder_files: std.Map<u64, u64>,
+                  mut folder_alloc: std.Map<u64, u64>,
+                  mut b: MftBuilder, start_parent: u64,
+                  logical: u64, allocated: u64) {
+    let cur = start_parent
+    let guard: u64 = 0
+    while guard <= b.links.len() + 2 {
+        guard = guard + 1
+        folder_size.insert(cur, mft_map_or_zero(folder_size, cur) + logical)
+        folder_files.insert(cur, mft_map_or_zero(folder_files, cur) + 1)
+        folder_alloc.insert(cur, mft_map_or_zero(folder_alloc, cur) + allocated)
+        if cur == b.root_record {
+            return
+        }
+        match b.primary.get_cloned(cur) {
+            .Some(link_idx) => { cur = b.links[link_idx].parent_record }
+            .None => { return }
+        }
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Synthetic record builder (tests + fuzz seeds)
+// ---------------------------------------------------------------------------
+fn mft_t_put_u16(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+}
+fn mft_t_put_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    mft_t_put_u16(mut b, off, v & 0xFFFFu32)
+    mft_t_put_u16(mut b, off + 2, (v >> 16u32) & 0xFFFFu32)
+}
+fn mft_t_put_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    mft_t_put_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    mft_t_put_u32(mut b, off + 4, (v >> 32u64).to_u32())
+}
+fn mft_t_align8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+fn mft_t_resident_attr(atype: u32, value: [u8]) -> Vec<u8> {
+    let total = mft_t_align8(24 + value.len())
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < total { b.push(0u8); i = i + 1 }
+    mft_t_put_u32(mut b, 0, atype)
+    mft_t_put_u32(mut b, 4, total.to_u32())
+    mft_t_put_u32(mut b, 16, value.len().to_u32())
+    mft_t_put_u16(mut b, 20, 24u32)
+    let j: u64 = 0
+    while j < value.len() { b[24 + j] = value[j]; j = j + 1 }
+    b
+}
+
+fn mft_t_filename_value(parent: u64, ns: u32, name: [u16], dos: u32, tag: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < 66 + name.len() * 2 { b.push(0u8); i = i + 1 }
+    mft_t_put_u64(mut b, 0, parent)
+    mft_t_put_u32(mut b, 56, dos)
+    mft_t_put_u32(mut b, 60, tag)
+    b[64] = name.len().to_u8()
+    b[65] = ns.to_u8()
+    let j: u64 = 0
+    while j < name.len() {
+        mft_t_put_u16(mut b, 66 + j * 2, name[j].to_u32())
+        j = j + 1
+    }
+    b
+}
+
+fn mft_t_nonres_data(allocated: u64, real: u64, runlist: [u8]) -> Vec<u8> {
+    let total = mft_t_align8(64 + runlist.len())
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < total { b.push(0u8); i = i + 1 }
+    mft_t_put_u32(mut b, 0, MFT_AT_DATA)
+    mft_t_put_u32(mut b, 4, total.to_u32())
+    b[8] = 1u8
+    mft_t_put_u16(mut b, 32, 64u32)
+    mft_t_put_u64(mut b, 40, allocated)
+    mft_t_put_u64(mut b, 48, real)
+    let j: u64 = 0
+    while j < runlist.len() { b[64 + j] = runlist[j]; j = j + 1 }
+    b
+}
+
+// 1024-byte record, sector 512, USA at 48, attrs at 56, fixup applied.
+fn mft_t_make_record(flags: u32, link_count: u32, attrs: [Vec<u8>]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < 1024 { b.push(0u8); i = i + 1 }
+    b[0] = 0x46u8; b[1] = 0x49u8; b[2] = 0x4Cu8; b[3] = 0x45u8
+    mft_t_put_u16(mut b, 4, 48u32)
+    mft_t_put_u16(mut b, 6, 3u32)
+    mft_t_put_u16(mut b, 16, 1u32)
+    mft_t_put_u16(mut b, 18, link_count)
+    mft_t_put_u16(mut b, 20, 56u32)
+    mft_t_put_u16(mut b, 22, flags)
+    mft_t_put_u32(mut b, 44, 42u32)
+    let pos: u64 = 56
+    let a: u64 = 0
+    while a < attrs.len() {
+        let j: u64 = 0
+        while j < attrs[a].len() { b[pos + j] = attrs[a][j]; j = j + 1 }
+        pos = pos + attrs[a].len()
+        a = a + 1
+    }
+    mft_t_put_u32(mut b, pos, MFT_AT_END)
+    mft_t_put_u32(mut b, 24, (pos + 8).to_u32())
+    // fixup: save tails, write USN
+    mft_t_put_u16(mut b, 48, 0x1234u32)
+    mft_t_put_u16(mut b, 50, mft_rd_u16(b, 510))
+    mft_t_put_u16(mut b, 52, mft_rd_u16(b, 1022))
+    mft_t_put_u16(mut b, 510, 0x1234u32)
+    mft_t_put_u16(mut b, 1022, 0x1234u32)
+    b
+}
+
+test "normal non-resident file" {
+    let name = mft_t_resident_attr(MFT_AT_FILE_NAME,
+        mft_t_filename_value(5, 1u32, [0x61u16, 0x2Eu16, 0x74u16, 0x78u16, 0x74u16], 0x20u32, 0u32))
+    // runlist: len 2 clusters at LCN 100 -> header 0x21, len 02, delta 100
+    let data = mft_t_nonres_data(8192, 5000, [0x11u8, 0x02u8, 100u8, 0u8])
+    let rec = mft_parse_record(mft_t_make_record(1u32, 1u32, [name, data]), 512)
+    assert rec.ok
+    assert rec.record_number == 42
+    assert rec.total_allocated == 8192
+    assert rec.total_logical == 5000
+    assert rec.names.len() == 1
+    assert rec.streams[0].run_count == 1
+}
+
+test "resident file allocated zero" {
+    let data = mft_t_resident_attr(MFT_AT_DATA, [1u8, 2u8, 3u8])
+    let rec = mft_parse_record(mft_t_make_record(1u32, 1u32, [data]), 512)
+    assert rec.ok
+    assert rec.total_allocated == 0
+    assert rec.total_logical == 3
+}
+
+test "hardlink counted once, DOS alias dropped" {
+    let n1 = mft_t_resident_attr(MFT_AT_FILE_NAME,
+        mft_t_filename_value(5, 1u32, [0x6Cu16, 0x6Fu16, 0x6Eu16, 0x67u16], 0u32, 0u32))
+    let n2 = mft_t_resident_attr(MFT_AT_FILE_NAME,
+        mft_t_filename_value(5, 2u32, [0x4Cu16, 0x4Fu16, 0x4Eu16, 0x47u16], 0u32, 0u32))
+    let data = mft_t_nonres_data(16384, 16000, [0x11u8, 0x04u8, 50u8, 0u8])
+    let rec = mft_parse_record(mft_t_make_record(1u32, 2u32, [n1, n2, data]), 512)
+    assert rec.ok
+    assert rec.link_count == 2
+    assert rec.total_allocated == 16384
+    assert mft_canonical_name_count(rec) == 1
+}
+
+test "sparse runlist and negative delta" {
+    // sparse 10 clusters (0x01 0x0A), then 2 clusters delta -30 (0x21 02 E2), end
+    let (runs, sparse, ok) = mft_decode_runlist(
+        [0x11u8, 4u8, 100u8, 0x01u8, 10u8, 0x11u8, 2u8, 0xE2u8, 0u8])
+    assert ok
+    assert runs == 3
+    assert sparse == 1
+    let (_r, _s, bad) = mft_decode_runlist([0x11u8, 2u8])
+    assert !bad
+}
+
+test "reparse symlink leaf tag" {
+    let name = mft_t_resident_attr(MFT_AT_FILE_NAME,
+        mft_t_filename_value(5, 1u32, [0x6Cu16], 0x400u32, 0xA000_000Cu32))
+    let tagv: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 { tagv.push(0u8); i = i + 1 }
+    mft_t_put_u32(mut tagv, 0, 0xA000_000Cu32)
+    let rp = mft_t_resident_attr(MFT_AT_REPARSE, tagv)
+    let rec = mft_parse_record(mft_t_make_record(1u32, 1u32, [name, rp]), 512)
+    assert rec.ok
+    assert rec.reparse_tag == 0xA000_000Cu32
+}
+
+test "skip reasons: empty baad deleted fixup truncated" {
+    let zero: Vec<u8> = []
+    let i: u64 = 0
+    while i < 1024 { zero.push(0u8); i = i + 1 }
+    assert mft_parse_record(zero, 512).skip == MFT_SKIP_EMPTY
+    let baad = mft_t_make_record(1u32, 1u32, [])
+    baad[0] = 0x42u8; baad[1] = 0x41u8; baad[2] = 0x41u8; baad[3] = 0x44u8
+    assert mft_parse_record(baad, 512).skip == MFT_SKIP_BAD_SIG
+    assert mft_parse_record(mft_t_make_record(0u32, 1u32, []), 512).skip == MFT_SKIP_NOT_IN_USE
+    let badfix = mft_t_make_record(1u32, 1u32, [])
+    mft_t_put_u16(mut badfix, 510, 0x9999u32)
+    assert mft_parse_record(badfix, 512).skip == MFT_SKIP_FIXUP
+    assert mft_parse_record([0x46u8, 0x49u8], 512).skip == MFT_SKIP_TRUNCATED
+}
+
+test "directory and attr list flags" {
+    let al = mft_t_resident_attr(MFT_AT_ATTR_LIST, [0u8, 0u8, 0u8, 0u8])
+    let rec = mft_parse_record(mft_t_make_record(3u32, 1u32, [al]), 512)
+    assert rec.ok
+    assert rec.is_directory
+    assert rec.has_attr_list
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic records (tests). Name helper: ASCII str -> UTF-16 units.
+// ---------------------------------------------------------------------------
+
+fn mft_t_u16s(text: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(text)
+}
+
+fn mft_t_name_in(parent: u64, text: str) -> MftName {
+    MftName {
+        name_utf16: mft_t_u16s(text), parent_record: parent,
+        ns: MFT_NS_WIN32, dos_flags: 0u32, reparse_tag: 0u32,
+    }
+}
+
+fn mft_t_dir_rec(record: u64, parent: u64, text: str, total_allocated: u64) -> MftRecord {
+    MftRecord {
+        record_number: record, is_directory: true, total_allocated,
+        names: [mft_t_name_in(parent, text)],
+    }
+}
+
+fn mft_t_file_rec(record: u64, parent: u64, text: str, total_logical: u64, total_allocated: u64) -> MftRecord {
+    MftRecord {
+        record_number: record, total_logical, total_allocated,
+        names: [mft_t_name_in(parent, text)],
+    }
+}
+
+// C:\ (5) +- Users (100) +- Zefi (101) +- big.iso 5000/8192, notes.txt 10/4096
+//         |                +- shared.bin 100/4096 (hardlink, also in Downloads)
+//         +- Downloads (102) +- shared.bin (2nd link), empty.dat 0/0
+//         +- linkdir (103, junction reparse) ; $MFT (0, system)
+fn mft_t_sample_records() -> Vec<MftRecord> {
+    let shared = mft_t_file_rec(202, 101, "shared.bin", 100, 4096)
+    shared.names.push(mft_t_name_in(102, "shared.bin"))
+    [
+        MftRecord {
+            record_number: 5, is_directory: true, total_allocated: 4096,
+            names: [mft_t_name_in(5, ".")],
+        },
+        MftRecord { record_number: 0, total_logical: 999999, names: [mft_t_name_in(5, "$$MFT")] },
+        mft_t_dir_rec(100, 5, "Users", 4096),
+        mft_t_dir_rec(101, 100, "Zefi", 4096),
+        mft_t_dir_rec(102, 5, "Downloads", 4096),
+        MftRecord {
+            record_number: 103, is_directory: true, reparse_tag: 0xA000_0003u32,
+            total_allocated: 0, names: [mft_t_name_in(5, "linkdir")],
+        },
+        mft_t_file_rec(200, 101, "big.iso", 5000, 8192),
+        mft_t_file_rec(201, 101, "notes.txt", 10, 4096),
+        shared,
+        mft_t_file_rec(203, 102, "empty.dat", 0, 0),
+    ]
+}
+
+test "sample tree totals and paths" {
+    let s = mft_build(mft_t_sample_records(), [], "C:\\", 10)
+    assert s.ok
+    assert s.files == 5
+    assert s.unique_files == 4
+    assert s.hardlink_aliases == 1
+    assert s.dirs == 3
+    assert s.apparent_bytes == 5210
+    assert s.unique_bytes == 5110
+    assert s.apparent_allocated == 8192 + 4096 + 4096 + 4096
+    assert s.unique_allocated == 8192 + 4096 + 4096
+    assert s.zero_byte_files == 1
+    assert s.reparse_leaves == 1
+    assert s.symlinks == 0
+    assert s.root_found
+    assert s.records_seen == 10
+    assert s.others == 0
+    assert s.allocated_source == "mft"
+    assert s.dir_allocated == 4096 * 4
+    assert s.largest[0].path == "C:\\Users\\Zefi\\big.iso"
+    assert s.largest[0].size == 5000
+    // Top folder: Users subtree apparent = 5000+10+100.
+    assert s.top_folders[0].path == "C:\\Users"
+    assert s.top_folders[0].size == 5110
+    assert s.top_folders[0].files == 3
+    // Users allocated: own 4096 + Zefi own 4096 + files 8192+4096+4096.
+    assert s.top_folders[0].allocated == 4096 + 4096 + 8192 + 4096 + 4096
+    assert s.top_folders[1].path == "C:\\Users\\Zefi"
+    assert s.top_folders[2].path == "C:\\Downloads"
+    assert s.top_folders[2].size == 100
+    assert s.top_folders[2].files == 2
+}
+
+test "subtree root excludes outside records" {
+    let s = mft_build(mft_t_sample_records(), ["Downloads"], "D:\\Downloads", 10)
+    assert s.ok
+    assert s.files == 2
+    assert s.unique_files == 2
+    assert s.hardlink_aliases == 0
+    assert s.dirs == 0
+    assert s.apparent_bytes == 100
+    assert s.largest[0].path == "D:\\Downloads\\shared.bin"
+    assert s.root_found
+    assert s.skipped == 0
+    assert s.top_folders.len() == 0
+}
+
+test "dos alias dropped, win32 kept" {
+    let rec = mft_t_file_rec(300, 5, "LongFileName.txt", 42, 4096)
+    rec.names.push(MftName {
+        name_utf16: mft_t_u16s("LONGFI~1.TXT"), parent_record: 5,
+        ns: MFT_NS_DOS, dos_flags: 0u32, reparse_tag: 0u32,
+    })
+    let root = MftRecord { record_number: 5, is_directory: true, names: [mft_t_name_in(5, ".")] }
+    let s = mft_build([root, rec], [], "C:\\", 10)
+    assert s.files == 1
+    assert s.hardlink_aliases == 0
+    assert s.largest[0].path == "C:\\LongFileName.txt"
+}
+
+test "orphan and cycle counted, never hangs" {
+    let root = MftRecord { record_number: 5, is_directory: true, names: [mft_t_name_in(5, ".")] }
+    let orphan = mft_t_file_rec(400, 999, "lost.txt", 10, 4096)
+    // Directory cycle: A parent B, B parent A; file inside A.
+    let a = mft_t_dir_rec(401, 402, "A", 4096)
+    let bdir = mft_t_dir_rec(402, 401, "B", 4096)
+    let inside = mft_t_file_rec(403, 401, "inside.txt", 10, 4096)
+    let s = mft_build([root, orphan, a, bdir, inside], [], "C:\\", 10)
+    assert s.ok
+    assert s.files == 0
+    // Orphan file + A, B and the file inside A (cycle-tainted): all
+    // four links land in skipped, none is followed.
+    assert s.skipped == 4
+    assert s.dirs == 0
+}
+
+test "extension, duplicate, not-ok and nameless counted" {
+    let root = MftRecord { record_number: 5, is_directory: true, names: [mft_t_name_in(5, ".")] }
+    let ext = MftRecord { record_number: 500, is_extension: true, total_allocated: 8192 }
+    let bad = MftRecord { record_number: 501, ok: false }
+    let dup1 = mft_t_file_rec(502, 5, "a.txt", 1, 4096)
+    let dup2 = mft_t_file_rec(502, 5, "a.txt", 1, 4096)
+    let nameless = MftRecord { record_number: 503, total_logical: 7 }
+    let s = mft_build([root, ext, bad, dup1, dup2, nameless], [], "C:\\", 10)
+    assert s.files == 1
+    // Extension + not-ok + duplicate; nameless record is not skipped.
+    assert s.skipped == 3
+    assert s.records_seen == 6
+    assert s.attr_list_records == 0
+}
+
+test "reparse symlink and cloud placeholder accounting" {
+    let root = MftRecord { record_number: 5, is_directory: true, names: [mft_t_name_in(5, ".")] }
+    let sym = MftRecord {
+        record_number: 600, reparse_tag: MFT_TAG_SYMLINK, total_allocated: 0,
+        total_logical: 30, names: [mft_t_name_in(5, "sym")],
+    }
+    let cloud_name = mft_t_name_in(5, "cloud.docx")
+    cloud_name.dos_flags = MFT_ATTR_RECALL_ON_DATA_ACCESS
+    let cloud = MftRecord {
+        record_number: 601, reparse_tag: 0x9000_001Au32,
+        total_allocated: 0, total_logical: 1000000,
+        names: [cloud_name],
+    }
+    let s = mft_build([root, sym, cloud], [], "C:\\", 10)
+    assert s.reparse_leaves == 2
+    assert s.symlinks == 1
+    assert s.cloud_placeholders == 1
+    assert s.files == 0
+    assert s.apparent_bytes == 0
+}
+
+test "urdu name path round trip" {
+    let root = MftRecord { record_number: 5, is_directory: true, names: [mft_t_name_in(5, ".")] }
+    let rec = MftRecord {
+        record_number: 700, total_logical: 5, total_allocated: 4096,
+        names: [MftName {
+            name_utf16: [0x0627u16, 0x0631u16, 0x062Fu16, 0x0648u16],
+            parent_record: 5, ns: MFT_NS_WIN32, dos_flags: 0u32, reparse_tag: 0u32,
+        }],
+    }
+    let s = mft_build([root, rec], [], "C:\\", 10)
+    assert s.files == 1
+    assert s.largest[0].path == "C:\\\u{0627}\u{0631}\u{062F}\u{0648}"
+}
+
+test "scale 100k records totals exact" {
+    let records: Vec<MftRecord> = [
+        MftRecord { record_number: 5, is_directory: true, total_allocated: 4096, names: [mft_t_name_in(5, ".")] },
+    ]
+    let d: u64 = 0
+    while d < 200 {
+        records.push(mft_t_dir_rec(1000 + d, 5, "dir$d", 4096))
+        let f: u64 = 0
+        while f < 500 {
+            records.push(mft_t_file_rec(100000 + d * 500 + f, 1000 + d, "f$f.bin", 100, 4096))
+            f = f + 1
+        }
+        d = d + 1
+    }
+    let s = mft_build(records, [], "C:\\", 10)
+    assert s.ok
+    assert s.files == 100000
+    assert s.unique_files == 100000
+    assert s.dirs == 200
+    assert s.unique_bytes == 10000000
+    assert s.top_folders[0].size == 50000
+    assert s.top_folders[0].files == 500
+}
+
+test "missing root is not ok" {
+    let s = mft_build([mft_t_file_rec(800, 5, "x.txt", 1, 4096)], [], "C:\\", 10)
+    assert !s.ok
+    assert !s.root_found
+    assert s.files == 0
+    assert s.records_seen == 1
+    assert s.allocated_source == "mft"
+}
+
+test "root components resolve case-insensitively, nested" {
+    let s = mft_build(mft_t_sample_records(), ["users", "ZEFI"], "C:\\Users\\Zefi", 10)
+    assert s.ok
+    assert s.root_found
+    assert s.files == 3
+    assert s.dirs == 0
+    assert s.largest[0].path == "C:\\Users\\Zefi\\big.iso"
+    assert s.top_folders.len() == 0
+}
+
+test "root component not found" {
+    let s = mft_build(mft_t_sample_records(), ["Nope"], "C:\\Nope", 10)
+    assert !s.ok
+    assert !s.root_found
+    assert s.files == 0
+    assert s.records_seen == 10
+    // A file as root: found, but not a directory scan.
+    let f = mft_build(mft_t_sample_records(), ["Users", "Zefi", "big.iso"],
+        "C:\\Users\\Zefi\\big.iso", 10)
+    assert !f.ok
+    assert f.root_found
+    // Descending through a file is not found.
+    let g = mft_build(mft_t_sample_records(), ["Users", "Zefi", "big.iso", "x"],
+        "C:\\Users\\Zefi\\big.iso\\x", 10)
+    assert !g.ok
+    assert !g.root_found
+}
+
+test "parse chunk: records, skipped kept, partial tail ignored" {
+    let name = mft_t_resident_attr(MFT_AT_FILE_NAME,
+        mft_t_filename_value(5, 1u32, [0x61u16], 0u32, 0u32))
+    let data = mft_t_nonres_data(8192, 5000, [0x11u8, 0x02u8, 100u8, 0u8])
+    let good = mft_t_make_record(1u32, 1u32, [name, data])
+    let buf: Vec<u8> = []
+    for byte in good { buf.push(byte) }
+    let z: u64 = 0
+    while z < 1024 { buf.push(0u8); z = z + 1 }
+    // Partial tail: 100 stray bytes, ignored and counted nowhere.
+    z = 0
+    while z < 100 { buf.push(0xFFu8); z = z + 1 }
+    let recs = mft_parse_chunk(buf, 1024, 40)
+    assert recs.len() == 2
+    assert recs[0].ok
+    assert recs[0].record_number == 40
+    assert recs[0].total_allocated == 8192
+    assert !recs[1].ok
+    assert recs[1].skip == MFT_SKIP_EMPTY
+    assert recs[1].record_number == 41
+    assert mft_parse_chunk([1u8, 2u8], 0, 0).len() == 0
+}
+
+test "chunk to build end to end" {
+    // Root dir record 5 + one file record 16, parsed from raw bytes.
+    let root_name = mft_t_resident_attr(MFT_AT_FILE_NAME,
+        mft_t_filename_value(5, 1u32, [0x2Eu16], 0x10000006u32, 0u32))
+    let root_rec = mft_t_make_record(3u32, 1u32, [root_name])
+    let file_name = mft_t_resident_attr(MFT_AT_FILE_NAME,
+        mft_t_filename_value(5, 1u32, [0x61u16, 0x2Eu16, 0x74u16, 0x78u16, 0x74u16], 0x20u32, 0u32))
+    let file_data = mft_t_nonres_data(4096, 123, [0x11u8, 0x01u8, 60u8, 0u8])
+    let file_rec = mft_t_make_record(1u32, 1u32, [file_name, file_data])
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < 17 {
+        if i == 5 {
+            for byte in root_rec { buf.push(byte) }
+        } else if i == 16 {
+            for byte in file_rec { buf.push(byte) }
+        } else {
+            let z: u64 = 0
+            while z < 1024 { buf.push(0u8); z = z + 1 }
+        }
+        i = i + 1
+    }
+    let recs = mft_parse_chunk(buf, 1024, 0)
+    assert recs.len() == 17
+    let s = mft_build(recs, [], "C:\\", 10)
+    assert s.ok
+    assert s.root_found
+    assert s.records_seen == 17
+    assert s.files == 1
+    assert s.unique_bytes == 123
+    assert s.largest[0].path == "C:\\a.txt"
+    assert s.largest[0].allocated == 4096
+}

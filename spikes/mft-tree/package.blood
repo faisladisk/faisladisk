@@ -1,0 +1,5 @@
+Package {
+    name: "mft-tree"
+    version: "0.1.0"
+    entry: "mfttree.main"
+}

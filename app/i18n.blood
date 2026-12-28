@@ -91,8 +91,9 @@ fn en_str(key: str) -> str {
         "search.none" => "Nothing matched \"{pattern}\" in {path}.",
         "search.found" => "{count} files · {size} total",
         "search.excluded" => "{count} files excluded by --exclude.",
-        "search.age_unknown" => "Note: file ages were unavailable in this scan, so --older-than could not match anything.",
-        "error.fast_unavailable" => "Fast scan (MFT) is not available yet in this build. Falling back to Standard scan (folder walk) — slower, same answers.",
+        "search.age_unknown" => "Note: {count} matching files had unknown age and were skipped by --older-than.",
+        "error.fast_unavailable" => "Fast scan (MFT) could not run here. Falling back to Standard scan (folder walk) — slower, same answers.",
+        "error.fast_declined" => "Admin permission was declined, so Fast scan cannot read the NTFS MFT. Falling back to Standard scan (folder walk) — slower, same answers.",
         _ => "",
     }
 }
@@ -175,8 +176,9 @@ fn ur_str(key: str) -> str {
         "search.none" => "{path} mein \"{pattern}\" se kuch nahi mila.",
         "search.found" => "{count} files · kul {size}",
         "search.excluded" => "--exclude ki wajah se {count} files chhor di gayin.",
-        "search.age_unknown" => "Note: is scan mein files ki umar maloom nahi ho saki, is liye --older-than kuch nahi dhoond saka.",
-        "error.fast_unavailable" => "Tez scan (MFT) is build mein abhi dastiyab nahi hai. Aam scan (folder walk) par wapas ja rahe hain — sust hai, jawab wohi milenge.",
+        "search.age_unknown" => "Note: {count} milti-julti files ki umar maloom nahi thi, is liye --older-than ne unhein chhor diya.",
+        "error.fast_unavailable" => "Tez scan (MFT) yahan nahi chal saka. Aam scan (folder walk) par wapas ja rahe hain — sust hai, jawab wohi milenge.",
+        "error.fast_declined" => "Admin ijazat nahi mili, is liye Tez scan NTFS MFT nahi parh sakta. Aam scan (folder walk) par wapas ja rahe hain — sust hai, jawab wohi milenge.",
         _ => "",
     }
 }
@@ -274,6 +276,7 @@ pub fn embedded_keys() -> Vec<str> {
         "search.excluded",
         "search.age_unknown",
         "error.fast_unavailable",
+        "error.fast_declined",
     ]
 }
 

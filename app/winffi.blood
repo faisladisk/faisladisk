@@ -217,6 +217,45 @@ pub fn winffi_entry_name(e: WinffiDirEntry) -> str {
 }
 
 // ---------------------------------------------------------------------------
+// Age from FILETIME (Sprint 7, from spikes/filetime-age, 7/7 there).
+//
+// FILETIME = 100 ns ticks since 1601-01-01 UTC, stored i64 by the
+// parser, so a raw u64 with the top bit set arrives negative
+// (year ~30828+, corrupt) and must read as unknown, never huge age.
+// Age is a tick DIFFERENCE / ticks-per-day, floored: converting an
+// absolute FILETIME to Unix ns (x100) overflows i64 at current dates.
+// "Now" converts the safe direction from std.sys.Clock.wall().ns.
+//   write <= 0 or now <= 0 -> -1 unknown (0 = unset, negative = corrupt)
+//   write > now            -> 0 known-not-old (clock skew / copied
+//                             files; never old, never counted unknown)
+//   otherwise              -> floor((now - write) / ticks_per_day)
+// Exactly 90d matches --older-than 90d (search: age >= threshold);
+// 89d23h floors to 89 and does not.
+// ---------------------------------------------------------------------------
+
+pub const WINFFI_TICKS_PER_DAY: i64 = 864_000_000_000i64
+pub const WINFFI_UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000i64
+
+// Unix-epoch nanoseconds (std.sys.Clock.wall().ns) -> FILETIME ticks.
+// Returns 0 for a pre-epoch/invalid reading so age stays unknown.
+pub fn winffi_filetime_from_unix_ns(unix_ns: i64) -> i64 {
+    if unix_ns < 0 {
+        return 0i64
+    }
+    WINFFI_UNIX_EPOCH_FILETIME + unix_ns / 100
+}
+
+pub fn winffi_age_days(write_filetime: i64, now_filetime: i64) -> i64 {
+    if write_filetime <= 0 || now_filetime <= 0 {
+        return -1i64
+    }
+    if write_filetime > now_filetime {
+        return 0i64
+    }
+    (now_filetime - write_filetime) / WINFFI_TICKS_PER_DAY
+}
+
+// ---------------------------------------------------------------------------
 // Synthetic buffer builder — test fixture (moved from the spike).
 // ---------------------------------------------------------------------------
 
@@ -541,4 +580,43 @@ test "winffi dot entries detected" {
     let (b, ok_b) = winffi_parse_dir_buffer(dotdot, dotdot.len())
     assert ok_b
     assert winffi_entry_is_dot(b[0])
+}
+
+// 2026-12-29T00:00:00Z as FILETIME (unix 1798502400), from the spike.
+const WINFFI_TEST_NOW: i64 = 134_429_760_000_000_000i64
+
+test "winffi unix ns to filetime epoch anchors" {
+    assert winffi_filetime_from_unix_ns(0) == WINFFI_UNIX_EPOCH_FILETIME
+    assert winffi_filetime_from_unix_ns(1_798_502_400_000_000_000i64) == WINFFI_TEST_NOW
+    // Sub-100ns remainder truncates, never rounds into the future.
+    assert winffi_filetime_from_unix_ns(199) == WINFFI_UNIX_EPOCH_FILETIME + 1
+    assert winffi_filetime_from_unix_ns(-1) == 0i64
+}
+
+test "winffi age whole days floor" {
+    assert winffi_age_days(WINFFI_TEST_NOW, WINFFI_TEST_NOW) == 0
+    assert winffi_age_days(WINFFI_TEST_NOW - WINFFI_TICKS_PER_DAY, WINFFI_TEST_NOW) == 1
+    // 89d23h is 89, not 90.
+    let almost = WINFFI_TEST_NOW - 90 * WINFFI_TICKS_PER_DAY + 3_600_000_000i64 * 10
+    assert winffi_age_days(almost, WINFFI_TEST_NOW) == 89
+    // 2026-09-30 -> 2026-12-29 is exactly 90 days.
+    assert winffi_age_days(134_352_000_000_000_000i64, WINFFI_TEST_NOW) == 90
+}
+
+test "winffi age unknown and future" {
+    assert winffi_age_days(0i64, WINFFI_TEST_NOW) == -1
+    assert winffi_age_days(-1i64, WINFFI_TEST_NOW) == -1
+    // Raw u64 with top bit set arrives as negative i64 from the parser.
+    assert winffi_age_days(-9_000_000_000_000_000_000i64, WINFFI_TEST_NOW) == -1
+    assert winffi_age_days(WINFFI_TEST_NOW, 0i64) == -1
+    // Future write time: known-not-old, age 0 — not unknown, never old.
+    assert winffi_age_days(WINFFI_TEST_NOW + WINFFI_TICKS_PER_DAY, WINFFI_TEST_NOW) == 0
+    assert winffi_age_days(WINFFI_TEST_NOW + 1, WINFFI_TEST_NOW) == 0
+}
+
+test "winffi age large values no overflow" {
+    // 2024 leap-day file vs 2026-12-29: 1034 days, in ticks only.
+    assert winffi_age_days(133_536_384_000_000_000i64, WINFFI_TEST_NOW) == 1034
+    // Oldest plausible NTFS file (1601 epoch + 1 tick) stays sane.
+    assert winffi_age_days(1i64, WINFFI_TEST_NOW) == 155_589
 }

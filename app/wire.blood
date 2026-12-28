@@ -1,0 +1,774 @@
+namespace faisladisk
+
+// FaislaDisk MFT helper wire protocol (Sprint 7 integration, Lane B).
+// Moved from spikes/mft-helper/main.blood (codec/state machine/argv
+// 12/12 there) per docs/MFT_HELPER.md §4. PURE: no FFI, no services,
+// no I/O — the same definitions serve the unelevated parent (pipe
+// server, HELLO validation, frame reassembly) and the elevated helper
+// (app/helper.blood: strict argv, HELLO/VOLUME_INFO/chunk/END frames).
+// One definition of the wire format, tested once, on Linux.
+//
+// Frame = 16-byte header + payload, all little-endian, explicit byte
+// packing (never struct memcpy — the format must not depend on Blood
+// @repr(C) padding):
+//   u32 magic "FDM1" | u8 type | u8 flags=0 | u16 reserved=0 |
+//   u32 seq | u32 payload_len (hard cap WIRE_MAX_FRAME_PAYLOAD)
+// seq starts at 1 for the first MFT_CHUNK and increments by 1; control
+// frames use seq 0. Any violation latches WireFrameStream.failed —
+// the parent closes the pipe and falls back to walk; never
+// resynchronise a metadata stream.
+//
+// Zero-command rule (docs/MFT_HELPER.md §1/§3): nothing in this file
+// (or the helper) reads parent->helper data. The pipe is inbound-only
+// on the parent side; argv is the helper's only input and is
+// shape-validated by wire_parse_helper_argv before anything is opened.
+
+// ---------------------------------------------------------------------------
+
+pub const WIRE_PROTO_VERSION: u32 = 1u32
+pub const WIRE_FRAME_MAGIC: u32 = 0x4644_4D31u32 // "FDM1"
+pub const WIRE_FRAME_HEADER_BYTES: u64 = 16u64
+pub const WIRE_MAX_FRAME_PAYLOAD: u64 = 16_777_216u64 // 16 MiB hard cap
+pub const WIRE_CHUNK_BYTES: u64 = 4_194_304u64 // 4 MiB stream chunk (record-aligned)
+
+pub const WIRE_FRAME_HELLO: u8 = 1u8 // payload: u32 proto, u32 pid, 16B nonce echo
+pub const WIRE_FRAME_VOLUME_INFO: u8 = 2u8 // payload: serialized NtfsVolumeData fields
+pub const WIRE_FRAME_MFT_CHUNK: u8 = 3u8 // payload: u64 first_record, then raw records
+pub const WIRE_FRAME_END: u8 = 4u8 // payload: u64 total_records, u64 total_bytes, u32 sparse_runs
+pub const WIRE_FRAME_ERROR: u8 = 5u8 // payload: u32 stage, u32 win32_error
+
+// Error stages (WIRE_FRAME_ERROR.stage). Parent maps these to a localised
+// fallback notice; the scan then proceeds by folder walk.
+pub const WIRE_STAGE_PIPE_CONNECT: u32 = 1u32
+pub const WIRE_STAGE_VOLUME_OPEN: u32 = 2u32
+pub const WIRE_STAGE_VOLUME_DATA: u32 = 3u32
+pub const WIRE_STAGE_BOOTSTRAP_READ: u32 = 4u32
+pub const WIRE_STAGE_RUNLIST: u32 = 5u32
+pub const WIRE_STAGE_STREAM_READ: u32 = 6u32
+pub const WIRE_STAGE_PIPE_WRITE: u32 = 7u32
+
+pub const WIRE_PIPE_PREFIX: str = "\\\\.\\pipe\\faisladisk-mft-"
+pub const WIRE_ERROR_CANCELLED: u32 = 1223u32 // UAC declined
+pub const WIRE_PIPE_ACCESS_INBOUND: u32 = 0x0000_0001u32
+pub const WIRE_FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000u32
+pub const WIRE_PIPE_TYPE_BYTE: u32 = 0u32
+pub const WIRE_PIPE_READMODE_BYTE: u32 = 0u32
+pub const WIRE_PIPE_WAIT: u32 = 0u32
+pub const WIRE_PIPE_UNLIMITED_INSTANCES: u32 = 255u32
+pub const WIRE_ERROR_PIPE_CONNECTED: u32 = 535u32
+pub const WIRE_ERROR_ACCESS_DENIED: u32 = 5u32 // stage-2 ERROR payload value
+pub const WIRE_VOLUME_INFO_BYTES: u64 = 60u64 // VOLUME_INFO payload, see below
+
+// Append `v` as little-endian bytes. WireFrame/volume-info serialization is
+// explicit byte packing, never struct memcpy — wire format must not depend
+// on Blood @repr(C) padding choices.
+pub fn wire_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn wire_push_u64_le(mut buf: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        buf.push(((v >> (i * 8)) & 0xFFu64).to_u8())
+        i = i + 1
+    }
+}
+
+pub fn wire_frame_header(frame_type: u8, seq: u32, payload_len: u32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    wire_push_u32_le(mut buf, WIRE_FRAME_MAGIC)
+    buf.push(frame_type)
+    buf.push(0u8) // flags, must be 0 in v1
+    buf.push(0u8) // reserved u16
+    buf.push(0u8)
+    wire_push_u32_le(mut buf, seq)
+    wire_push_u32_le(mut buf, payload_len)
+    buf
+}
+
+
+// --- nonce / pipe name / argv (pure) ---------------------------------------
+
+pub fn wire_hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v } // 0-9, a-f (lowercase only)
+}
+
+pub fn wire_nonce_to_hex(nonce: [u8]) -> Option<str> {
+    if nonce.len() != 16 { return .None }
+    let digits = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 0
+    while i < 16 {
+        let b = nonce[i]
+        out.push(digits[(b >> 4u8).to_u64()..(b >> 4u8).to_u64() + 1])
+        out.push(digits[(b & 15u8).to_u64()..(b & 15u8).to_u64() + 1])
+        i = i + 1
+    }
+    .Some(out)
+}
+
+pub fn wire_hex_value(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { return .Some(c - 48u8) }
+    if c >= 97u8 && c <= 102u8 { return .Some(c - 87u8) }
+    .None // uppercase rejected: one canonical spelling, no ambiguity
+}
+
+pub fn wire_nonce_from_hex(s: str) -> Option<Vec<u8>> {
+    let b = std.bytes.of_str(s)
+    if b.len() != 32 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 16 {
+        let hi = wire_hex_value(b[i * 2])
+        let lo = wire_hex_value(b[i * 2 + 1])
+        match hi {
+            .Some(h) => match lo {
+                .Some(l) => out.push((h << 4u8) | l)
+                .None => return .None
+            }
+            .None => return .None
+        }
+        i = i + 1
+    }
+    .Some(out)
+}
+
+pub fn wire_pipe_name_from_nonce(nonce: [u8]) -> Option<str> {
+    match wire_nonce_to_hex(nonce) {
+        .Some(hex) => .Some("${WIRE_PIPE_PREFIX}${hex}")
+        .None => .None
+    }
+}
+
+// GUID shape: 8-4-4-4-12 lowercase hex with dashes, no braces (argv carries
+// the bare GUID; the helper adds \\?\Volume{...} itself).
+pub fn wire_valid_volume_guid(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() != 36 { return false }
+    let i: u64 = 0
+    while i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b[i] != 45u8 { return false } // '-'
+        } else {
+            match wire_hex_value(b[i]) {
+                .Some(_) => {}
+                .None => return false
+            }
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub struct WireHelperArgs {
+    pub pipe_name: str
+    pub volume_guid: str
+    pub nonce: Vec<u8>
+}
+
+// Strict argv schema (docs §1): exactly
+//   --elevated-helper --pipe <name> --volume <guid> --nonce <hex32> --mode mft
+// Order fixed, no extras, pipe name must be our prefix + the same nonce
+// hex (a helper pointed at someone else's pipe refuses to start).
+pub fn wire_parse_helper_argv(args: [str]) -> Option<WireHelperArgs> {
+    if args.len() != 9 { return .None }
+    if args[0] != "--elevated-helper" { return .None }
+    if args[1] != "--pipe" || args[3] != "--volume" { return .None }
+    if args[5] != "--nonce" || args[7] != "--mode" { return .None }
+    if args[8] != "mft" { return .None }
+    if !wire_valid_volume_guid(args[4].clone()) { return .None }
+    let nonce = wire_nonce_from_hex(args[6].clone())
+    match nonce {
+        .Some(n) => {
+            match wire_pipe_name_from_nonce(n) {
+                .Some(expected) => {
+                    if args[2] != expected { return .None }
+                    .Some(WireHelperArgs {
+                        pipe_name: args[2].clone(),
+                        volume_guid: args[4].clone(),
+                        nonce: n,
+                    })
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+// Parent-side parameter string for ShellExecuteExW. Every value is
+// already shape-validated (pipe name = prefix+hex, GUID, hex nonce), so
+// no quoting/escaping surface exists — assert that by construction:
+// build only from validated parts, never from user text.
+pub fn wire_helper_parameters(pipe_name: str, volume_guid: str, nonce_hex: str) -> Option<str> {
+    if pipe_name != "${WIRE_PIPE_PREFIX}${nonce_hex}" { return .None }
+    if !wire_valid_volume_guid(volume_guid.clone()) { return .None }
+    match wire_nonce_from_hex(nonce_hex.clone()) {
+        .Some(_) => .Some("--elevated-helper --pipe ${pipe_name} --volume ${volume_guid} --nonce ${nonce_hex} --mode mft")
+        .None => .None
+    }
+}
+
+// --- frame codec (pure) -----------------------------------------------------
+
+pub struct WireFrame {
+    pub frame_type: u8
+    pub seq: u32
+    pub payload: Vec<u8>
+}
+
+pub fn wire_encode_frame(frame_type: u8, seq: u32, payload: [u8]) -> Option<Vec<u8>> {
+    if frame_type < 1u8 || frame_type > 5u8 { return .None }
+    if payload.len() > WIRE_MAX_FRAME_PAYLOAD { return .None }
+    if frame_type == WIRE_FRAME_MFT_CHUNK {
+        if seq == 0u32 { return .None }
+    } else if seq != 0u32 {
+        return .None // control frames always seq 0 (docs §4)
+    }
+    let out = wire_frame_header(frame_type, seq, payload.len().to_u32())
+    let i: u64 = 0
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1
+    }
+    .Some(out)
+}
+
+pub fn wire_rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+pub fn wire_rd_u64_le(buf: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (buf[off + i].to_u64() << (i * 8))
+        i = i + 1
+    }
+    v
+}
+
+// Parse one frame from the front of buf. .None = incomplete OR invalid;
+// callers that must distinguish use wire_frame_header_valid() once 16 bytes
+// are buffered (the reassembler does exactly that).
+pub fn wire_parse_frame(buf: [u8]) -> Option<WireFrame> {
+    if buf.len() < WIRE_FRAME_HEADER_BYTES { return .None }
+    if !wire_frame_header_valid(buf) { return .None }
+    let payload_len = wire_rd_u32_le(buf, 12).to_u64()
+    if buf.len() < WIRE_FRAME_HEADER_BYTES + payload_len { return .None }
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < payload_len {
+        payload.push(buf[WIRE_FRAME_HEADER_BYTES + i])
+        i = i + 1
+    }
+    .Some(WireFrame { frame_type: buf[4], seq: wire_rd_u32_le(buf, 8), payload })
+}
+
+pub fn wire_frame_header_valid(buf: [u8]) -> bool {
+    if buf.len() < WIRE_FRAME_HEADER_BYTES { return false }
+    if wire_rd_u32_le(buf, 0) != WIRE_FRAME_MAGIC { return false }
+    if buf[4] < 1u8 || buf[4] > 5u8 { return false }
+    if buf[5] != 0u8 || buf[6] != 0u8 || buf[7] != 0u8 { return false }
+    if wire_rd_u32_le(buf, 12).to_u64() > WIRE_MAX_FRAME_PAYLOAD { return false }
+    true
+}
+
+// --- payload builders / readers (pure) --------------------------------------
+
+pub fn wire_hello_payload(pid: u32, nonce: [u8]) -> Option<Vec<u8>> {
+    if nonce.len() != 16 { return .None }
+    let out: Vec<u8> = []
+    wire_push_u32_le(mut out, WIRE_PROTO_VERSION)
+    wire_push_u32_le(mut out, pid)
+    let i: u64 = 0
+    while i < 16 {
+        out.push(nonce[i])
+        i = i + 1
+    }
+    .Some(out)
+}
+
+// Parent-side HELLO validation: exact length, version match, nonce echo
+// byte-identical. PID cross-check vs GetNamedPipeClientProcessId happens
+// at the call site (needs the pipe handle); this checks the payload.
+pub fn wire_validate_hello(payload: [u8], expected_nonce: [u8]) -> Option<u32> {
+    if payload.len() != 24 || expected_nonce.len() != 16 { return .None }
+    if wire_rd_u32_le(payload, 0) != WIRE_PROTO_VERSION { return .None }
+    let i: u64 = 0
+    while i < 16 {
+        if payload[8 + i] != expected_nonce[i] { return .None }
+        i = i + 1
+    }
+    .Some(wire_rd_u32_le(payload, 4)) // helper pid as claimed
+}
+
+pub fn wire_end_payload(total_records: u64, total_bytes: u64, sparse_runs: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    wire_push_u64_le(mut out, total_records)
+    wire_push_u64_le(mut out, total_bytes)
+    wire_push_u32_le(mut out, sparse_runs)
+    out
+}
+
+pub fn wire_error_payload(stage: u32, win32_error: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    wire_push_u32_le(mut out, stage)
+    wire_push_u32_le(mut out, win32_error)
+    out
+}
+
+// MFT_CHUNK payload: u64 first_record, then raw records (whole records
+// only; the helper sends header/prefix/records as separate writes to
+// avoid copying 4 MiB, this builder is the canonical layout + test
+// fixture shape).
+pub fn wire_chunk_payload(first_record: u64, records: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    wire_push_u64_le(mut out, first_record)
+    let i: u64 = 0
+    while i < records.len() {
+        out.push(records[i])
+        i = i + 1
+    }
+    out
+}
+
+// VOLUME_INFO payload (docs §4): the geometry fields the parent needs
+// before chunks arrive, explicit LE packing, 60 bytes:
+//   0 u64 volume_serial (raw NTFS serial bits) | 8 u64 total_clusters
+//  16 u64 free_clusters | 24 u32 bytes_per_sector | 28 u32 bytes_per_cluster
+//  32 u32 bytes_per_file_record | 36 u64 mft_valid_data_length
+//  44 u64 mft_start_lcn | 52 u64 mft_record_count
+// The helper builds it from validated geometry
+// (helper_volume_info_payload); the parent parses it here and must
+// re-validate the values before trusting totals/record size — this
+// parser checks shape (exact length) only, never plausibility.
+pub struct WireVolumeInfo {
+    pub volume_serial: u64
+    pub total_clusters: u64
+    pub free_clusters: u64
+    pub bytes_per_sector: u32
+    pub bytes_per_cluster: u32
+    pub bytes_per_file_record: u32
+    pub mft_valid_data_length: u64
+    pub mft_start_lcn: u64
+    pub mft_record_count: u64
+}
+
+pub fn wire_volume_info_payload(info: WireVolumeInfo) -> Vec<u8> {
+    let out: Vec<u8> = []
+    wire_push_u64_le(mut out, info.volume_serial)
+    wire_push_u64_le(mut out, info.total_clusters)
+    wire_push_u64_le(mut out, info.free_clusters)
+    wire_push_u32_le(mut out, info.bytes_per_sector)
+    wire_push_u32_le(mut out, info.bytes_per_cluster)
+    wire_push_u32_le(mut out, info.bytes_per_file_record)
+    wire_push_u64_le(mut out, info.mft_valid_data_length)
+    wire_push_u64_le(mut out, info.mft_start_lcn)
+    wire_push_u64_le(mut out, info.mft_record_count)
+    out
+}
+
+pub fn wire_parse_volume_info(payload: [u8]) -> Option<WireVolumeInfo> {
+    if payload.len() != WIRE_VOLUME_INFO_BYTES { return .None }
+    .Some(WireVolumeInfo {
+        volume_serial: wire_rd_u64_le(payload, 0),
+        total_clusters: wire_rd_u64_le(payload, 8),
+        free_clusters: wire_rd_u64_le(payload, 16),
+        bytes_per_sector: wire_rd_u32_le(payload, 24),
+        bytes_per_cluster: wire_rd_u32_le(payload, 28),
+        bytes_per_file_record: wire_rd_u32_le(payload, 32),
+        mft_valid_data_length: wire_rd_u64_le(payload, 36),
+        mft_start_lcn: wire_rd_u64_le(payload, 44),
+        mft_record_count: wire_rd_u64_le(payload, 52),
+    })
+}
+
+// --- stream reassembler + protocol state machine (pure) ---------------------
+//
+// Pipe reads split anywhere (header across reads, several frames per
+// read). feed() appends bytes and returns every complete, validated
+// frame. Any protocol violation latches `failed` — parent closes the
+// pipe and falls back to walk; never resynchronise (docs §4).
+
+pub struct WireFrameStream {
+    pub buf: Vec<u8>
+    pub state: u32 // 0 expect HELLO, 1 VOLUME_INFO, 2 chunks, 3 done
+    pub next_seq: u32
+    pub chunk_bytes: u64 // record bytes received (payload minus 8B header)
+    pub failed: bool
+}
+
+pub fn wire_frame_stream_new() -> WireFrameStream {
+    WireFrameStream { buf: [], state: 0u32, next_seq: 1u32, chunk_bytes: 0, failed: false }
+}
+
+pub fn wire_frame_stream_feed(mut fs: WireFrameStream, data: [u8]) -> Vec<WireFrame> {
+    let out: Vec<WireFrame> = []
+    if fs.failed { return out }
+    let i: u64 = 0
+    while i < data.len() {
+        fs.buf.push(data[i])
+        i = i + 1
+    }
+    while true {
+        if fs.buf.len() < WIRE_FRAME_HEADER_BYTES { break }
+        if !wire_frame_header_valid(fs.buf) {
+            fs.failed = true
+            break
+        }
+        let payload_len = wire_rd_u32_le(fs.buf, 12).to_u64()
+        if fs.buf.len() < WIRE_FRAME_HEADER_BYTES + payload_len { break }
+        match wire_parse_frame(fs.buf) {
+            .Some(frame) => {
+                // Drop consumed bytes.
+                let rest: Vec<u8> = []
+                let j = WIRE_FRAME_HEADER_BYTES + payload_len
+                while j < fs.buf.len() {
+                    rest.push(fs.buf[j])
+                    j = j + 1
+                }
+                fs.buf = rest
+                if !wire_frame_stream_accept(mut fs, frame.clone()) {
+                    fs.failed = true
+                    break
+                }
+                out.push(frame)
+            }
+            .None => {
+                fs.failed = true
+                break
+            }
+        }
+    }
+    out
+}
+
+// Ordering + seq + END-total validation. Chunk payload must carry the
+// 8-byte first_record prefix and a whole number of records is checked by
+// the parser lane (record size known from VOLUME_INFO there); here we
+// enforce first_record continuity only via cumulative chunk_bytes when
+// the caller sets record_size — kept simple: seq + totals.
+pub fn wire_frame_stream_accept(mut fs: WireFrameStream, frame: WireFrame) -> bool {
+    if fs.state == 0u32 {
+        if frame.frame_type != WIRE_FRAME_HELLO || frame.seq != 0u32 { return false }
+        fs.state = 1u32
+        return true
+    }
+    if fs.state == 1u32 {
+        if frame.frame_type == WIRE_FRAME_ERROR && frame.seq == 0u32 {
+            fs.state = 3u32
+            return true
+        }
+        if frame.frame_type != WIRE_FRAME_VOLUME_INFO || frame.seq != 0u32 { return false }
+        fs.state = 2u32
+        return true
+    }
+    if fs.state == 2u32 {
+        if frame.frame_type == WIRE_FRAME_MFT_CHUNK {
+            if frame.seq != fs.next_seq { return false }
+            if frame.payload.len() < 8 { return false }
+            fs.next_seq = fs.next_seq + 1u32
+            fs.chunk_bytes = fs.chunk_bytes + (frame.payload.len() - 8)
+            return true
+        }
+        if frame.frame_type == WIRE_FRAME_END && frame.seq == 0u32 {
+            if frame.payload.len() != 20 { return false }
+            if wire_rd_u64_le(frame.payload, 8) != fs.chunk_bytes { return false }
+            fs.state = 3u32
+            return true
+        }
+        if frame.frame_type == WIRE_FRAME_ERROR && frame.seq == 0u32 {
+            fs.state = 3u32
+            return true
+        }
+        return false
+    }
+    false // state 3: nothing after END/ERROR
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure logic only, runnable on Linux (moved from spike).
+// ---------------------------------------------------------------------------
+
+test "frame header layout" {
+    let h = wire_frame_header(WIRE_FRAME_MFT_CHUNK, 7u32, 1024u32)
+    assert h.len() == 16
+    assert h[0] == 0x31u8 // "FDM1" little-endian: 31 4D 44 46
+    assert h[1] == 0x4Du8
+    assert h[2] == 0x44u8
+    assert h[3] == 0x46u8
+    assert h[4] == WIRE_FRAME_MFT_CHUNK
+    assert h[8] == 7u8 // seq LE
+    assert h[12] == 0u8 // 1024 = 0x400 LE
+    assert h[13] == 4u8
+}
+
+test "nonce hex round trip and pipe name" {
+    let nonce: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 255u8]
+    match wire_nonce_to_hex(nonce) {
+        .Some(hex) => {
+            assert hex == "000102030405060708090a0b0c0d0eff"
+            match wire_nonce_from_hex(hex) {
+                .Some(back) => assert back == nonce
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    assert wire_nonce_from_hex("000102030405060708090A0B0C0D0EFF") == .None // uppercase rejected
+    assert wire_nonce_from_hex("00") == .None
+    match wire_pipe_name_from_nonce(nonce) {
+        .Some(name) => assert name == "\\\\.\\pipe\\faisladisk-mft-000102030405060708090a0b0c0d0eff"
+        .None => assert false
+    }
+}
+
+test "argv strict schema" {
+    let good: Vec<str> = ["--elevated-helper", "--pipe", "\\\\.\\pipe\\faisladisk-mft-000102030405060708090a0b0c0d0eff", "--volume", "12345678-1234-1234-1234-123456789abc", "--nonce", "000102030405060708090a0b0c0d0eff", "--mode", "mft"]
+    match wire_parse_helper_argv(good) {
+        .Some(a) => {
+            assert a.volume_guid == "12345678-1234-1234-1234-123456789abc"
+            assert a.nonce.len() == 16
+        }
+        .None => assert false
+    }
+    // Pipe name not bound to nonce -> refuse.
+    let bad_pipe: Vec<str> = ["--elevated-helper", "--pipe", "\\\\.\\pipe\\faisladisk-mft-ffffffffffffffffffffffffffffffff", "--volume", "12345678-1234-1234-1234-123456789abc", "--nonce", "000102030405060708090a0b0c0d0eff", "--mode", "mft"]
+    match wire_parse_helper_argv(bad_pipe) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // Extra arg / wrong mode / bad guid -> refuse.
+    let extra: Vec<str> = ["--elevated-helper", "--pipe", "x", "--volume", "y", "--nonce", "z", "--mode", "mft", "--extra"]
+    match wire_parse_helper_argv(extra) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    assert !wire_valid_volume_guid("{12345678-1234-1234-1234-123456789abc}")
+    assert !wire_valid_volume_guid("12345678-1234-1234-1234-123456789ab")
+    match wire_helper_parameters("\\\\.\\pipe\\faisladisk-mft-000102030405060708090a0b0c0d0eff", "12345678-1234-1234-1234-123456789abc", "000102030405060708090a0b0c0d0eff") {
+        .Some(p) => assert p.starts_with("--elevated-helper --pipe ")
+        .None => assert false
+    }
+    match wire_helper_parameters("\\\\.\\pipe\\evil", "12345678-1234-1234-1234-123456789abc", "000102030405060708090a0b0c0d0eff") {
+        .Some(_) => assert false // pipe not bound to nonce -> refuse
+        .None => {}
+    }
+}
+
+test "frame codec round trip and rejection" {
+    match wire_encode_frame(WIRE_FRAME_HELLO, 0u32, [1u8, 2u8, 3u8]) {
+        .Some(bytes) => {
+            assert bytes.len() == 19
+            match wire_parse_frame(bytes) {
+                .Some(f) => {
+                    assert f.frame_type == WIRE_FRAME_HELLO
+                    assert f.seq == 0u32
+                    assert f.payload == [1u8, 2u8, 3u8]
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_MFT_CHUNK, 0u32, []) {
+        .Some(_) => assert false // chunk seq must start at 1
+        .None => {}
+    }
+    match wire_encode_frame(WIRE_FRAME_HELLO, 3u32, []) {
+        .Some(_) => assert false // control seq must be 0
+        .None => {}
+    }
+    match wire_encode_frame(9u8, 0u32, []) {
+        .Some(_) => assert false
+        .None => {}
+    }
+    // Corrupt magic / oversized length header rejected.
+    let bad = wire_frame_header(WIRE_FRAME_HELLO, 0u32, 0u32)
+    bad[0] = 0u8
+    assert !wire_frame_header_valid(bad)
+    assert !wire_frame_header_valid(wire_frame_header(WIRE_FRAME_HELLO, 0u32, 16_777_217u32))
+}
+
+test "hello validation" {
+    let nonce: Vec<u8> = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+    match wire_hello_payload(4242u32, nonce) {
+        .Some(p) => {
+            match wire_validate_hello(p, nonce) {
+                .Some(pid) => assert pid == 4242u32
+                .None => assert false
+            }
+            let wrong: Vec<u8> = [1u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+            match wire_validate_hello(p, wrong) {
+                .Some(_) => assert false
+                .None => {}
+            }
+        }
+        .None => assert false
+    }
+}
+
+test "stream reassembly split and batched" {
+    let nonce: Vec<u8> = [7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8]
+    let wire: Vec<u8> = []
+    match wire_hello_payload(100u32, nonce) {
+        .Some(p) => match wire_encode_frame(WIRE_FRAME_HELLO, 0u32, p) {
+            .Some(f) => {
+                let i: u64 = 0
+                while i < f.len() { wire.push(f[i])
+                    i = i + 1 } }
+            .None => assert false
+        }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_VOLUME_INFO, 0u32, [1u8, 2u8]) {
+        .Some(f) => {
+                let i: u64 = 0
+                while i < f.len() { wire.push(f[i])
+                    i = i + 1 } }
+        .None => assert false
+    }
+    // One chunk: first_record 0 + 1024 record bytes.
+    let chunk: Vec<u8> = []
+    wire_push_u64_le(mut chunk, 0)
+    let k: u64 = 0
+    while k < 1024 {
+        chunk.push(0x46u8)
+        k = k + 1
+    }
+    match wire_encode_frame(WIRE_FRAME_MFT_CHUNK, 1u32, chunk) {
+        .Some(f) => {
+                let i: u64 = 0
+                while i < f.len() { wire.push(f[i])
+                    i = i + 1 } }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_END, 0u32, wire_end_payload(1, 1024, 0u32)) {
+        .Some(f) => {
+                let i: u64 = 0
+                while i < f.len() { wire.push(f[i])
+                    i = i + 1 } }
+        .None => assert false
+    }
+    // Feed one byte at a time: header splits must reassemble.
+    let fs = wire_frame_stream_new()
+    let got: Vec<WireFrame> = []
+    let i: u64 = 0
+    while i < wire.len() {
+        let frames = wire_frame_stream_feed(mut fs, [wire[i]])
+        let j: u64 = 0
+        while j < frames.len() {
+            got.push(frames[j].clone())
+            j = j + 1
+        }
+        i = i + 1
+    }
+    assert !fs.failed
+    assert fs.state == 3u32
+    assert got.len() == 4
+    assert got[2].frame_type == WIRE_FRAME_MFT_CHUNK
+    assert fs.chunk_bytes == 1024
+}
+
+test "stream rejects seq gap, bad order, end total mismatch" {
+    let nonce: Vec<u8> = [7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8]
+    // Chunk before HELLO.
+    let fs1 = wire_frame_stream_new()
+    match wire_encode_frame(WIRE_FRAME_MFT_CHUNK, 1u32, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) {
+        .Some(f) => { let _ = wire_frame_stream_feed(mut fs1, f) }
+        .None => assert false
+    }
+    assert fs1.failed
+    // Seq gap: 1 then 3.
+    let fs2 = wire_frame_stream_new()
+    match wire_hello_payload(1u32, nonce) {
+        .Some(p) => match wire_encode_frame(WIRE_FRAME_HELLO, 0u32, p) {
+            .Some(f) => { let _ = wire_frame_stream_feed(mut fs2, f) }
+            .None => assert false
+        }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_VOLUME_INFO, 0u32, []) {
+        .Some(f) => { let _ = wire_frame_stream_feed(mut fs2, f) }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_MFT_CHUNK, 3u32, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) {
+        .Some(f) => { let _ = wire_frame_stream_feed(mut fs2, f) }
+        .None => assert false
+    }
+    assert fs2.failed
+    // END total_bytes lies about chunk bytes.
+    let fs3 = wire_frame_stream_new()
+    match wire_hello_payload(1u32, nonce) {
+        .Some(p) => match wire_encode_frame(WIRE_FRAME_HELLO, 0u32, p) {
+            .Some(f) => { let _ = wire_frame_stream_feed(mut fs3, f) }
+            .None => assert false
+        }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_VOLUME_INFO, 0u32, []) {
+        .Some(f) => { let _ = wire_frame_stream_feed(mut fs3, f) }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_END, 0u32, wire_end_payload(0, 999, 0u32)) {
+        .Some(f) => { let _ = wire_frame_stream_feed(mut fs3, f) }
+        .None => assert false
+    }
+    assert fs3.failed
+    // ERROR frame is a clean terminal state.
+    let fs4 = wire_frame_stream_new()
+    match wire_hello_payload(1u32, nonce) {
+        .Some(p) => match wire_encode_frame(WIRE_FRAME_HELLO, 0u32, p) {
+            .Some(f) => { let _ = wire_frame_stream_feed(mut fs4, f) }
+            .None => assert false
+        }
+        .None => assert false
+    }
+    match wire_encode_frame(WIRE_FRAME_ERROR, 0u32, wire_error_payload(WIRE_STAGE_VOLUME_OPEN, WIRE_ERROR_ACCESS_DENIED)) {
+        .Some(f) => { let _ = wire_frame_stream_feed(mut fs4, f) }
+        .None => assert false
+    }
+    assert !fs4.failed
+    assert fs4.state == 3u32
+}
+
+test "wire volume info and chunk payload round trip" {
+    let info = WireVolumeInfo {
+        volume_serial: 0x1234_5678_9ABC_DEF0u64,
+        total_clusters: 62_514_774,
+        free_clusters: 10_000_000,
+        bytes_per_sector: 512u32,
+        bytes_per_cluster: 4096u32,
+        bytes_per_file_record: 1024u32,
+        mft_valid_data_length: 268_435_456,
+        mft_start_lcn: 786_432,
+        mft_record_count: 262_144,
+    }
+    let payload = wire_volume_info_payload(info)
+    assert payload.len() == WIRE_VOLUME_INFO_BYTES
+    match wire_parse_volume_info(payload) {
+        .Some(back) => {
+            assert back.volume_serial == info.volume_serial
+            assert back.total_clusters == 62_514_774
+            assert back.bytes_per_cluster == 4096u32
+            assert back.mft_valid_data_length == 268_435_456
+            assert back.mft_record_count == 262_144
+        }
+        .None => assert false
+    }
+    match wire_parse_volume_info([1u8, 2u8, 3u8]) {
+        .Some(_) => assert false // exact length only
+        .None => {}
+    }
+    let chunk = wire_chunk_payload(4096, [9u8, 8u8, 7u8])
+    assert chunk.len() == 11
+    assert wire_rd_u64_le(chunk, 0) == 4096
+    assert chunk[8] == 9u8
+}

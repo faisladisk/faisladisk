@@ -2,11 +2,16 @@ Package {
     name: "faisladisk"
     version: "0.1.0"
     entry: "faisladisk.main"
-    // Sprint 5 single-package FFI (docs/WIN_FFI_PATH.md option 1):
-    // Windows links real kernel32; Linux/macOS compile ffi_stub.c
-    // sentinels so dev builds link. Call sites are guarded by
-    // std.os.windows() — the stub is never expected to run.
-    // Symbol list is the audit surface: read-only enumeration only.
+    // Single-package FFI (docs/WIN_FFI_PATH.md option 1, Sprint 5+7):
+    // Windows links real kernel32/shell32/advapi32/bcrypt; the common
+    // helper_shim.c provides the fd_* shim (DACL pipe, runas launch,
+    // bounded overlapped I/O) on Windows and failure sentinels for
+    // every symbol off-Windows so Linux/macOS dev builds link.
+    // Call sites are std.os.windows()-guarded — stubs never run.
+    // Symbol list is the audit surface: read-only enumeration, volume
+    // read, pipe IPC, doctor probes. No delete/lock symbol (WriteFile
+    // is the helper's pipe client only; the volume handle is opened
+    // GENERIC_READ and never written).
     ffi: Ffi {
         symbols: [
             "CreateFileW",
@@ -14,9 +19,28 @@ Package {
             "GetLastError",
             "GetTickCount64",
             "GetFileInformationByHandleEx",
+            "GetCurrentProcessId",
+            "DeviceIoControl",
+            "SetFilePointerEx",
+            "ReadFile",
+            "WriteFile",
+            "GetVolumePathNameW",
+            "GetVolumeNameForVolumeMountPointW",
+            "GetNamedPipeClientProcessId",
+            "DisconnectNamedPipe",
+            "GetModuleFileNameW",
+            "BCryptGenRandom",
+            "fd_create_parent_pipe",
+            "fd_shell_execute_runas",
+            "fd_pipe_connect_overlapped",
+            "fd_pipe_read_overlapped",
+            "IsProcessorFeaturePresent",
+            "GetDriveTypeW",
+            "GetVolumeInformationW",
+            "GetDiskFreeSpaceExW",
+            "IsUserAnAdmin",
         ]
-        linux: Link { c_sources: ["ffi_stub.c"] }
-        macos: Link { c_sources: ["ffi_stub.c"] }
-        windows: Link { libs: ["kernel32"] }
+        common: Link { c_sources: ["helper_shim.c"] }
+        windows: Link { libs: ["kernel32", "shell32", "advapi32", "bcrypt"] }
     }
 }

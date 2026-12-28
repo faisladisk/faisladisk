@@ -1,0 +1,11 @@
+namespace mftlive
+
+// Spike entry: link/smoke proof only. The real parent sequence is
+// driven by ParentSession outcomes from the app's --fast path at
+// integration; running it here would pop UAC on a CI runner, which
+// must never happen. Off-Windows every wrapper refuses before FFI.
+pub fn main() -> u8 {
+    provide { ParentKernel32, ParentShim } {
+        parent_smoke()
+    }
+}

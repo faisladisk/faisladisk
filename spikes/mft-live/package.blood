@@ -1,0 +1,39 @@
+// FaislaDisk MFT parent pipe+launch spike package — Sprint 7 Lane 1.
+// DRAFT, UNCOMPILED-ON-WINDOWS. Design: docs/MFT_HELPER.md §2.
+// Parent (unelevated) side only: create the named pipe with a per-user
+// DACL, elevate the same exe via the C shim, authenticate the pipe
+// client by PID + HELLO nonce, stream frames with a watchdog, fall
+// back to walk on any failure. Helper side is helper/ (Lane 2);
+// integration merges both into app/ (one binary, ADR-005).
+// No write/delete/lock/terminate symbol is declared anywhere in this
+// package — audit that claim in this list. parent_shim.c compiles on
+// every OS (common c_sources): real CreateNamedPipeW/ShellExecuteExW
+// on Windows, stubs elsewhere.
+Package {
+    name: "mft-live"
+    version: "0.1.0"
+    entry: "mftlive.main"
+    ffi: Ffi {
+        symbols: [
+            "ConnectNamedPipe",
+            "DisconnectNamedPipe",
+            "GetNamedPipeClientProcessId",
+            "CreateEventW",
+            "WaitForSingleObject",
+            "GetOverlappedResult",
+            "CancelIoEx",
+            "ReadFile",
+            "CloseHandle",
+            "GetLastError",
+            "GetTickCount64",
+            "GetModuleFileNameW",
+            "BCryptGenRandom",
+            "fd_create_parent_pipe",
+            "fd_shell_execute_runas",
+        ]
+        common: Link { c_sources: ["parent_shim.c"] }
+        windows: Link {
+            libs: ["kernel32", "shell32", "advapi32", "bcrypt"]
+        }
+    }
+}

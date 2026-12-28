@@ -1,0 +1,1500 @@
+namespace mftlivehelper
+
+// FaislaDisk — Sprint 7 Lane 2: elevated-helper volume read loop.
+// Helper side of docs/MFT_HELPER.md §5 steps 2-7, assembled from the
+// proven spikes: geometry validation (spikes/volume-geometry), frame
+// codec + runlist/extents (spikes/mft-helper), fixup rules
+// (spikes/mft-blood). New in this lane:
+//   * bootstrap record-0 minimal parse: apply fixup, walk attributes,
+//     extract the unnamed non-resident $DATA runlist (stage 4/5);
+//   * chunk-stream planner: extents -> record-aligned 4 MiB chunks made
+//     of segments (a chunk may span extent boundaries; sparse segments
+//     zero-fill), cursor state machine, never streams past
+//     mft_valid_data_length rounded down to whole records;
+//   * the read loop itself: open volume -> geometry -> VOLUME_INFO ->
+//     bootstrap -> plan -> per-segment seek/read_exact -> MFT_CHUNK
+//     frames -> END, FRAME_ERROR(stage, err) on any failure.
+// Pure parts are tested on Linux, including an end-to-end synthetic
+// volume assembled through the planner. The Win32 sequence is a typed
+// skeleton: UNCOMPILED-ON-WINDOWS until CI links it and Zefi's N4200
+// runs it against a real volume (docs/MFT_HELPER.md §8).
+//
+// Security invariants (unchanged): helper accepts no commands after
+// connecting; volume opened GENERIC_READ, never locked/dismounted;
+// every offset derived from disk bytes is validated before use on the
+// elevated handle; no write/delete symbol in package.blood.
+
+// ---------------------------------------------------------------------------
+// Constants (protocol: docs/MFT_HELPER.md §4; Win32: SDK, re-verify in CI)
+// ---------------------------------------------------------------------------
+
+pub const PROTO_VERSION: u32 = 1u32
+pub const FRAME_MAGIC: u32 = 0x4644_4D31u32 // "FDM1"
+pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216u64 // 16 MiB hard cap
+pub const CHUNK_BYTES: u64 = 4_194_304u64 // 4 MiB, record-aligned
+
+pub const FRAME_HELLO: u8 = 1u8
+pub const FRAME_VOLUME_INFO: u8 = 2u8
+pub const FRAME_MFT_CHUNK: u8 = 3u8
+pub const FRAME_END: u8 = 4u8
+pub const FRAME_ERROR: u8 = 5u8
+
+pub const STAGE_PIPE_CONNECT: u32 = 1u32
+pub const STAGE_VOLUME_OPEN: u32 = 2u32
+pub const STAGE_VOLUME_DATA: u32 = 3u32
+pub const STAGE_BOOTSTRAP_READ: u32 = 4u32
+pub const STAGE_RUNLIST: u32 = 5u32
+pub const STAGE_STREAM_READ: u32 = 6u32
+pub const STAGE_PIPE_WRITE: u32 = 7u32
+
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const GENERIC_WRITE: u32 = 0x4000_0000u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000u32
+pub const INVALID_HANDLE_RAW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const FILE_BEGIN: u32 = 0u32
+pub const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064u32
+pub const VOLUME_DATA_BYTES: u64 = 96u64
+pub const ERROR_BROKEN_PIPE: u32 = 109u32
+
+// Geometry reject reasons (spikes/volume-geometry GEO_*).
+pub const GEO_OK: u32 = 0u32
+pub const GEO_SHORT_BUFFER: u32 = 1u32
+pub const GEO_BAD_SECTOR: u32 = 2u32
+pub const GEO_BAD_CLUSTER: u32 = 3u32
+pub const GEO_BAD_RECORD: u32 = 4u32
+pub const GEO_BAD_TOTALS: u32 = 5u32
+pub const GEO_BAD_MFT: u32 = 6u32
+pub const GEO_OVERFLOW: u32 = 7u32
+
+// Bootstrap record-0 reject reasons (stage 4/5 detail).
+pub const BOOT_OK: u32 = 0u32
+pub const BOOT_BAD_SIG: u32 = 1u32 // not "FILE" (incl. BAAD)
+pub const BOOT_TRUNCATED: u32 = 2u32
+pub const BOOT_FIXUP: u32 = 3u32
+pub const BOOT_NOT_IN_USE: u32 = 4u32
+pub const BOOT_NO_DATA: u32 = 5u32 // no unnamed $DATA found
+pub const BOOT_RESIDENT_DATA: u32 = 6u32 // $DATA resident: not a real $MFT
+pub const BOOT_CORRUPT: u32 = 7u32 // attr walk bounds/monotonic failure
+
+@repr(transparent)
+pub struct WinHandle {
+    priv raw: u64
+}
+
+pub fn handle_is_invalid(h: WinHandle) -> bool {
+    h.raw == INVALID_HANDLE_RAW
+}
+
+// NOT shareable: helper is single-threaded by design; pipe backpressure
+// is the flow control (docs/MFT_HELPER.md §2).
+extern service Kernel32 {
+    fn create_file_w(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security_attrs: Option<std.ffi.Ptr<u8>>,
+        disposition: u32,
+        flags: u32,
+        template_file: Option<WinHandle>,
+    ) -> WinHandle = "CreateFileW"
+
+    fn close_handle(h: WinHandle) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+
+    fn device_io_control_bytes(
+        h: WinHandle,
+        code: u32,
+        in_buf: Option<std.ffi.Ptr<u8>>,
+        in_size: u32,
+        @ptr mut out: [u8],
+        out_size: u32,
+        mut bytes_returned: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "DeviceIoControl"
+
+    fn set_file_pointer_ex(h: WinHandle, distance: i64, mut new_pos: i64, method: u32) -> i32 = "SetFilePointerEx"
+
+    fn read_file(
+        h: WinHandle,
+        @ptr mut buf: [u8],
+        bytes_to_read: u32,
+        mut bytes_read: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "ReadFile"
+
+    // Pipe client writes only. The volume handle is never written.
+    fn write_file(
+        h: WinHandle,
+        @ptr buf: [u8],
+        bytes_to_write: u32,
+        mut bytes_written: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "WriteFile"
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers (explicit LE packing; wire format never struct memcpy)
+// ---------------------------------------------------------------------------
+
+pub fn rd_u16(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() | (buf[off + 1].to_u32() << 8u32)
+}
+
+pub fn rd_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+pub fn rd_u64(buf: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (buf[off + i].to_u64() << (i * 8))
+        i = i + 1
+    }
+    v
+}
+
+pub fn rd_i64(buf: [u8], off: u64) -> i64 {
+    rd_u64(buf, off).to_i64()
+}
+
+pub fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        buf.push(((v >> (i * 8)) & 0xFFu64).to_u8())
+        i = i + 1
+    }
+}
+
+pub fn zeros(n: u64) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        buf.push(0u8)
+        i = i + 1
+    }
+    buf
+}
+
+pub fn mul_checked(a: u64, b: u64) -> Option<u64> {
+    if a != 0 && b > 0xFFFF_FFFF_FFFF_FFFFu64 / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+pub fn is_power_of_two(v: u64) -> bool {
+    v != 0 && (v & (v - 1)) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Geometry: parse + validate NTFS_VOLUME_DATA_BUFFER (96 B, layout in
+// spikes/volume-geometry). Stricter than a sanity check because every
+// derived offset is used on an elevated handle.
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub struct VolumeGeometry {
+    volume_serial: i64
+    number_sectors: u64
+    total_clusters: u64
+    free_clusters: u64
+    total_reserved: u64
+    bytes_per_sector: u32
+    bytes_per_cluster: u32
+    bytes_per_file_record: u32
+    clusters_per_file_record: u32
+    mft_valid_data_length: u64
+    mft_start_lcn: u64
+    mft2_start_lcn: u64
+    mft_zone_start: u64
+    mft_zone_end: u64
+    volume_bytes: u64
+    free_bytes: u64
+    sectors_per_cluster: u64
+    mft_byte_offset: u64 // bootstrap seek target
+    mft_record_count: u64 // floor(valid_length / record size)
+}
+
+pub fn parse_volume_data(buf: [u8], bytes_returned: u64) -> (Option<VolumeGeometry>, u32) {
+    if bytes_returned != VOLUME_DATA_BYTES || buf.len() < VOLUME_DATA_BYTES {
+        return (.None, GEO_SHORT_BUFFER)
+    }
+    let serial = rd_i64(buf, 0)
+    let sectors = rd_i64(buf, 8)
+    let total_clusters_i = rd_i64(buf, 16)
+    let free_clusters_i = rd_i64(buf, 24)
+    let reserved_i = rd_i64(buf, 32)
+    let bps = rd_u32(buf, 40)
+    let bpc = rd_u32(buf, 44)
+    let bpfr = rd_u32(buf, 48)
+    let cpfr = rd_u32(buf, 52)
+    let mft_valid_i = rd_i64(buf, 56)
+    let mft_start_i = rd_i64(buf, 64)
+    let mft2_start_i = rd_i64(buf, 72)
+    let zone_start_i = rd_i64(buf, 80)
+    let zone_end_i = rd_i64(buf, 88)
+
+    if bps != 512u32 && bps != 4096u32 {
+        return (.None, GEO_BAD_SECTOR)
+    }
+    if bpc == 0u32 || bpc > 2_097_152u32 || !is_power_of_two(bpc.to_u64())
+        || bpc < bps || bpc % bps != 0u32 {
+        return (.None, GEO_BAD_CLUSTER)
+    }
+    if bpfr != 1024u32 && bpfr != 4096u32 {
+        return (.None, GEO_BAD_RECORD)
+    }
+    if bpfr >= bpc && cpfr != bpfr / bpc {
+        return (.None, GEO_BAD_RECORD)
+    }
+    if sectors <= 0 || total_clusters_i <= 0 || free_clusters_i < 0
+        || reserved_i < 0 || free_clusters_i > total_clusters_i
+        || reserved_i > total_clusters_i {
+        return (.None, GEO_BAD_TOTALS)
+    }
+    let total_clusters = total_clusters_i.to_u64()
+    let sectors_per_cluster = (bpc / bps).to_u64()
+    match mul_checked(total_clusters, sectors_per_cluster) {
+        .Some(expect) => {
+            let got = sectors.to_u64()
+            if got < expect || got >= expect + sectors_per_cluster {
+                return (.None, GEO_BAD_TOTALS)
+            }
+        }
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    if mft_valid_i <= 0 || mft_start_i < 0 || mft_start_i >= total_clusters_i
+        || mft2_start_i < 0 || mft2_start_i >= total_clusters_i
+        || zone_start_i < 0 || zone_end_i < zone_start_i
+        || zone_end_i > total_clusters_i {
+        return (.None, GEO_BAD_MFT)
+    }
+    let volume_bytes = match mul_checked(total_clusters, bpc.to_u64()) {
+        .Some(v) => v
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    let mft_valid = mft_valid_i.to_u64()
+    if mft_valid > volume_bytes {
+        return (.None, GEO_BAD_MFT)
+    }
+    let free_bytes = match mul_checked(free_clusters_i.to_u64(), bpc.to_u64()) {
+        .Some(v) => v
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    let mft_offset = match mul_checked(mft_start_i.to_u64(), bpc.to_u64()) {
+        .Some(v) => v
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    let geo = VolumeGeometry {
+        volume_serial: serial,
+        number_sectors: sectors.to_u64(),
+        total_clusters,
+        free_clusters: free_clusters_i.to_u64(),
+        total_reserved: reserved_i.to_u64(),
+        bytes_per_sector: bps,
+        bytes_per_cluster: bpc,
+        bytes_per_file_record: bpfr,
+        clusters_per_file_record: cpfr,
+        mft_valid_data_length: mft_valid,
+        mft_start_lcn: mft_start_i.to_u64(),
+        mft2_start_lcn: mft2_start_i.to_u64(),
+        mft_zone_start: zone_start_i.to_u64(),
+        mft_zone_end: zone_end_i.to_u64(),
+        volume_bytes,
+        free_bytes,
+        sectors_per_cluster,
+        mft_byte_offset: mft_offset,
+        mft_record_count: mft_valid / bpfr.to_u64(),
+    }
+    (.Some(geo), GEO_OK)
+}
+
+// VOLUME_INFO payload (docs §4): geometry the parent needs before chunks
+// arrive, explicit LE packing. Parent re-validates with the same rules.
+pub fn volume_info_payload(g: VolumeGeometry) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u64_le(mut buf, g.volume_serial.to_u64())
+    push_u64_le(mut buf, g.total_clusters)
+    push_u64_le(mut buf, g.free_clusters)
+    push_u32_le(mut buf, g.bytes_per_sector)
+    push_u32_le(mut buf, g.bytes_per_cluster)
+    push_u32_le(mut buf, g.bytes_per_file_record)
+    push_u64_le(mut buf, g.mft_valid_data_length)
+    push_u64_le(mut buf, g.mft_start_lcn)
+    push_u64_le(mut buf, g.mft_record_count)
+    buf
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap: record 0 minimal parse. The helper parses exactly one record
+// with admin rights (docs §3): apply fixup, walk attributes, extract the
+// unnamed non-resident $DATA runlist. Everything else streams raw.
+// ---------------------------------------------------------------------------
+
+pub const AT_ATTR_LIST: u32 = 0x20u32
+pub const AT_DATA: u32 = 0x80u32
+pub const AT_END: u32 = 0xFFFF_FFFFu32
+
+pub struct Bootstrap {
+    pub runlist: Vec<u8>
+    pub has_attr_list: bool
+    pub data_allocated: u64
+    pub data_real: u64
+}
+
+// Apply USA fixup in place on a mutable copy (rules from
+// spikes/mft-blood apply_fixup). Raw volume reads carry the update
+// sequence number in each sector trailer; without this the attribute
+// walk would read corrupted tail bytes.
+pub fn apply_fixup(mut buf: Vec<u8>, sector: u64) -> u32 {
+    if sector == 0 || !is_power_of_two(sector) {
+        return BOOT_CORRUPT
+    }
+    if buf.len() < sector || buf.len() % sector != 0 {
+        return BOOT_TRUNCATED
+    }
+    let usa_off = rd_u16(buf, 4).to_u64()
+    let usa_count = rd_u16(buf, 6).to_u64()
+    if usa_count != buf.len() / sector + 1 {
+        return BOOT_FIXUP
+    }
+    if usa_off + usa_count * 2 > buf.len() {
+        return BOOT_FIXUP
+    }
+    let usn = rd_u16(buf, usa_off)
+    let i: u64 = 0
+    while i + 1 < usa_count {
+        let tail = (i + 1) * sector - 2
+        if rd_u16(buf, tail) != usn {
+            return BOOT_FIXUP
+        }
+        let orig = rd_u16(buf, usa_off + 2 + i * 2)
+        buf[tail] = (orig & 0xFFu32).to_u8()
+        buf[tail + 1] = ((orig >> 8u32) & 0xFFu32).to_u8()
+        i = i + 1
+    }
+    BOOT_OK
+}
+
+// Extract the $MFT $DATA runlist from raw record 0. Returns
+// (bootstrap, BOOT_OK) or (.None, reason). Attribute walk is monotonic,
+// 8-aligned, bounds-checked; any malformation rejects — the parent
+// falls back to walk, the helper never guesses with admin rights.
+// $ATTRIBUTE_LIST presence is reported, not fatal here: docs §6 makes
+// it fatal only if the base runlist fails coverage validation later.
+pub fn extract_mft_runlist(raw: [u8], sector: u64) -> (Option<Bootstrap>, u32) {
+    if raw.len() < 48 {
+        return (.None, BOOT_TRUNCATED)
+    }
+    if raw[0] != 0x46u8 || raw[1] != 0x49u8 || raw[2] != 0x4Cu8 || raw[3] != 0x45u8 {
+        return (.None, BOOT_BAD_SIG) // "FILE"
+    }
+    let buf = zeros(raw.len())
+    let c: u64 = 0
+    while c < raw.len() {
+        buf[c] = raw[c]
+        c = c + 1
+    }
+    let fix = apply_fixup(mut buf, sector)
+    if fix != BOOT_OK {
+        return (.None, fix)
+    }
+    let flags = rd_u16(buf, 22)
+    if flags & 1u32 == 0u32 {
+        return (.None, BOOT_NOT_IN_USE)
+    }
+    let attrs_off = rd_u16(buf, 20).to_u64()
+    let bytes_used = rd_u32(buf, 24).to_u64()
+    let limit = if bytes_used > 0 && bytes_used <= buf.len() { bytes_used } else { buf.len() }
+    if attrs_off < 42 || attrs_off >= limit {
+        return (.None, BOOT_CORRUPT)
+    }
+    let has_attr_list = false
+    let pos = attrs_off
+    while pos + 16 <= limit {
+        let atype = rd_u32(buf, pos)
+        if atype == AT_END {
+            break
+        }
+        let alen = rd_u32(buf, pos + 4).to_u64()
+        // Monotonic progress: length at least the common header,
+        // 8-aligned, inside the record. Anything else stops the walk.
+        if alen < 16 || alen % 8 != 0 || pos + alen > limit {
+            return (.None, BOOT_CORRUPT)
+        }
+        if atype == AT_ATTR_LIST {
+            has_attr_list = true
+        }
+        if atype == AT_DATA {
+            let non_resident = buf[pos + 8]
+            let name_len = buf[pos + 9]
+            if name_len == 0u8 {
+                if non_resident == 0u8 {
+                    return (.None, BOOT_RESIDENT_DATA)
+                }
+                if alen < 64 {
+                    return (.None, BOOT_CORRUPT)
+                }
+                let lowest_vcn = rd_i64(buf, pos + 16)
+                if lowest_vcn != 0 {
+                    // Extension-record fragment; base record must carry
+                    // VCN 0. Treat as missing, never stitch blindly.
+                    return (.None, BOOT_NO_DATA)
+                }
+                let runlist_off = rd_u16(buf, pos + 32).to_u64()
+                if runlist_off < 64 || runlist_off >= alen {
+                    return (.None, BOOT_CORRUPT)
+                }
+                let runlist: Vec<u8> = []
+                let i = pos + runlist_off
+                while i < pos + alen {
+                    runlist.push(buf[i])
+                    i = i + 1
+                }
+                let boot = Bootstrap {
+                    runlist,
+                    has_attr_list,
+                    data_allocated: rd_u64(buf, pos + 40),
+                    data_real: rd_u64(buf, pos + 48),
+                }
+                return (.Some(boot), BOOT_OK)
+            }
+        }
+        pos = pos + alen
+    }
+    (.None, BOOT_NO_DATA)
+}
+
+// ---------------------------------------------------------------------------
+// Runlist decode + extent validation (ported from spikes/mft-helper,
+// itself a port of src/mft/mft_parser.py). Never panics on hostile bytes.
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct Run {
+    lcn: i64 // -1 = sparse hole
+    length_clusters: u64
+}
+
+@derive(std.Eq)
+pub struct Extent {
+    byte_offset: u64
+    byte_length: u64
+    sparse: bool
+}
+
+pub fn decode_runlist(data: [u8]) -> Option<Vec<Run>> {
+    let runs: Vec<Run> = []
+    let pos: u64 = 0
+    let current_lcn: i64 = 0
+    while true {
+        if pos >= data.len() {
+            return .None
+        }
+        let header = data[pos]
+        pos = pos + 1
+        if header == 0u8 {
+            return .Some(runs)
+        }
+        let len_size = (header & 0x0Fu8).to_u64()
+        let off_size = ((header >> 4u8) & 0x0Fu8).to_u64()
+        if len_size == 0 || len_size > 8 || off_size > 8 {
+            return .None
+        }
+        if pos + len_size + off_size > data.len() {
+            return .None
+        }
+        let length: u64 = 0
+        let i: u64 = 0
+        while i < len_size {
+            length = length | (data[pos + i].to_u64() << (i * 8))
+            i = i + 1
+        }
+        pos = pos + len_size
+        if length == 0 {
+            return .None
+        }
+        if off_size == 0 {
+            runs.push(Run { lcn: -1, length_clusters: length })
+        } else {
+            let delta: i64 = 0
+            let j: u64 = 0
+            while j < off_size {
+                delta = delta | (data[pos + j].to_i64() << (j * 8).to_i64())
+                j = j + 1
+            }
+            let shift = (64 - off_size * 8).to_i64()
+            delta = (delta << shift) >> shift
+            pos = pos + off_size
+            current_lcn = current_lcn + delta
+            if current_lcn < 0 {
+                return .None
+            }
+            runs.push(Run { lcn: current_lcn, length_clusters: length })
+        }
+    }
+    .None
+}
+
+// Validate runs against geometry, convert to byte extents. Coverage
+// rule (docs §5 step 5): total runlist bytes must cover
+// mft_valid_data_length, exceed it by at most 1024 clusters. This is
+// also the $ATTRIBUTE_LIST gate: a base runlist that under-covers
+// rejects here and the scan falls back to walk (docs §6).
+pub fn runs_to_extents(
+    runs: [Run],
+    bytes_per_cluster: u64,
+    total_clusters: u64,
+    mft_valid_data_length: u64,
+) -> Option<Vec<Extent>> {
+    if bytes_per_cluster == 0 || total_clusters == 0 {
+        return .None
+    }
+    let extents: Vec<Extent> = []
+    let total_bytes: u64 = 0
+    let i: u64 = 0
+    while i < runs.len() {
+        let run = runs[i].clone()
+        if run.length_clusters > total_clusters {
+            return .None
+        }
+        let byte_length = run.length_clusters * bytes_per_cluster
+        if run.lcn >= 0 {
+            let lcn = run.lcn.to_u64()
+            if lcn > total_clusters || run.length_clusters > total_clusters - lcn {
+                return .None
+            }
+            extents.push(Extent {
+                byte_offset: lcn * bytes_per_cluster,
+                byte_length,
+                sparse: false,
+            })
+        } else {
+            extents.push(Extent { byte_offset: 0, byte_length, sparse: true })
+        }
+        total_bytes = total_bytes + byte_length
+        i = i + 1
+    }
+    if total_bytes < mft_valid_data_length {
+        return .None
+    }
+    if total_bytes > mft_valid_data_length + bytes_per_cluster * 1024 {
+        return .None
+    }
+    .Some(extents)
+}
+
+// ---------------------------------------------------------------------------
+// Chunk-stream planner. Turns validated extents into record-aligned
+// chunks for MFT_CHUNK frames. A chunk is a list of segments because it
+// may span extent boundaries (fragmented $MFT) or include a sparse run
+// (zero-filled, counted for END). The planner caps the stream at
+// total_records * record_size: extents may cover cluster rounding past
+// mft_valid_data_length, and a torn tail record is never streamed.
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct Segment {
+    byte_offset: u64 // volume offset; meaningless when sparse
+    byte_length: u64
+    dst_offset: u64 // offset inside the chunk buffer
+    sparse: bool
+}
+
+@derive(std.Eq)
+pub struct ChunkPlan {
+    pub first_record: u64
+    pub record_count: u64
+    pub byte_length: u64 // record_count * record_size
+    pub segments: Vec<Segment>
+}
+
+@derive(std.Eq)
+pub struct StreamPlan {
+    pub extents: Vec<Extent>
+    pub record_size: u64
+    pub total_records: u64
+    pub total_bytes: u64 // total_records * record_size
+    pub chunk_records: u64
+    pub sparse_runs: u32
+}
+
+pub struct StreamCursor {
+    pub extent_idx: u64
+    pub extent_used: u64 // bytes already consumed inside extents[extent_idx]
+    pub next_record: u64
+    pub chunks_emitted: u64
+}
+
+pub fn records_per_chunk(record_size: u64) -> u64 {
+    if record_size == 0 || record_size > CHUNK_BYTES {
+        return 1
+    }
+    CHUNK_BYTES / record_size
+}
+
+// Build a plan from validated extents + geometry. Rejects empty plans
+// and extents that under-cover the record stream (defence in depth:
+// runs_to_extents already checked coverage of valid length).
+pub fn stream_plan_new(move extents: Vec<Extent>, g: VolumeGeometry) -> Option<StreamPlan> {
+    let record_size = g.bytes_per_file_record.to_u64()
+    if record_size == 0 || g.mft_record_count == 0 || extents.len() == 0 {
+        return .None
+    }
+    let total_bytes = match mul_checked(g.mft_record_count, record_size) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let covered: u64 = 0
+    let sparse_runs: u32 = 0
+    let i: u64 = 0
+    while i < extents.len() {
+        covered = covered + extents[i].byte_length
+        if extents[i].sparse {
+            sparse_runs = sparse_runs + 1u32
+        }
+        i = i + 1
+    }
+    if covered < total_bytes {
+        return .None
+    }
+    .Some(StreamPlan {
+        extents,
+        record_size,
+        total_records: g.mft_record_count,
+        total_bytes,
+        chunk_records: records_per_chunk(record_size),
+        sparse_runs,
+    })
+}
+
+pub fn stream_cursor_new() -> StreamCursor {
+    StreamCursor { extent_idx: 0, extent_used: 0, next_record: 0, chunks_emitted: 0 }
+}
+
+pub fn stream_done(plan: StreamPlan, cursor: StreamCursor) -> bool {
+    cursor.next_record >= plan.total_records
+}
+
+// Next chunk, advancing the cursor. .None when the stream is complete.
+// Invariants (tested): chunks are contiguous in first_record, segment
+// dst_offsets are contiguous from 0, segment byte_lengths sum to
+// byte_length, no segment reads past its extent or past total_bytes.
+pub fn stream_next(plan: StreamPlan, mut cursor: StreamCursor) -> Option<ChunkPlan> {
+    if cursor.next_record >= plan.total_records {
+        return .None
+    }
+    let remaining_records = plan.total_records - cursor.next_record
+    let take_records = if remaining_records > plan.chunk_records {
+        plan.chunk_records
+    } else {
+        remaining_records
+    }
+    let want = take_records * plan.record_size
+    let segments: Vec<Segment> = []
+    let filled: u64 = 0
+    while filled < want {
+        if cursor.extent_idx >= plan.extents.len() {
+            return .None // under-covered; stream_plan_new rejects this
+        }
+        let ext = plan.extents[cursor.extent_idx].clone()
+        let ext_remaining = ext.byte_length - cursor.extent_used
+        if ext_remaining == 0 {
+            cursor.extent_idx = cursor.extent_idx + 1
+            cursor.extent_used = 0
+            continue
+        }
+        let need = want - filled
+        let take = if ext_remaining > need { need } else { ext_remaining }
+        segments.push(Segment {
+            byte_offset: if ext.sparse { 0 } else { ext.byte_offset + cursor.extent_used },
+            byte_length: take,
+            dst_offset: filled,
+            sparse: ext.sparse,
+        })
+        filled = filled + take
+        cursor.extent_used = cursor.extent_used + take
+        if cursor.extent_used >= ext.byte_length {
+            cursor.extent_idx = cursor.extent_idx + 1
+            cursor.extent_used = 0
+        }
+    }
+    let chunk = ChunkPlan {
+        first_record: cursor.next_record,
+        record_count: take_records,
+        byte_length: want,
+        segments,
+    }
+    cursor.next_record = cursor.next_record + take_records
+    cursor.chunks_emitted = cursor.chunks_emitted + 1
+    .Some(chunk)
+}
+
+// Pure assembly of the whole stream from an in-memory volume image:
+// exactly what the FFI loop does segment by segment, minus the syscalls.
+// Tests drive this against synthetic fragmented/sparse volumes; a
+// segment reading past the image rejects instead of fabricating bytes.
+pub fn stream_assemble(plan: StreamPlan, volume: [u8]) -> Option<Vec<u8>> {
+    let out = zeros(plan.total_bytes)
+    let cursor = stream_cursor_new()
+    while true {
+        match stream_next(plan.clone(), mut cursor) {
+            .None => break
+            .Some(chunk) => {
+                let s: u64 = 0
+                while s < chunk.segments.len() {
+                    let seg = chunk.segments[s].clone()
+                    if !seg.sparse {
+                        if seg.byte_offset + seg.byte_length > volume.len() {
+                            return .None
+                        }
+                        let dst_base = chunk.first_record * plan.record_size + seg.dst_offset
+                        let i: u64 = 0
+                        while i < seg.byte_length {
+                            out[dst_base + i] = volume[seg.byte_offset + i]
+                            i = i + 1
+                        }
+                    }
+                    // Sparse: out is already zero-filled.
+                    s = s + 1
+                }
+            }
+        }
+    }
+    if cursor.next_record != plan.total_records {
+        return .None
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Frames (docs §4) + pipe write. Partial writes loop via a scratch copy:
+// @ptr passes the slice base, so offsetting needs either verified
+// sub-slicing or a copy — this lane takes the copy (≤1 MiB per write,
+// pipe-speed, correctness first; revisit if profiling ever shows it).
+// ---------------------------------------------------------------------------
+
+pub fn frame_header(frame_type: u8, seq: u32, payload_len: u32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u32_le(mut buf, FRAME_MAGIC)
+    buf.push(frame_type)
+    buf.push(0u8) // flags
+    buf.push(0u8) // reserved u16
+    buf.push(0u8)
+    push_u32_le(mut buf, seq)
+    push_u32_le(mut buf, payload_len)
+    buf
+}
+
+pub fn hello_payload(pid: u32, nonce: [u8]) -> Option<Vec<u8>> {
+    if nonce.len() != 16 {
+        return .None
+    }
+    let buf: Vec<u8> = []
+    push_u32_le(mut buf, PROTO_VERSION)
+    push_u32_le(mut buf, pid)
+    let i: u64 = 0
+    while i < 16 {
+        buf.push(nonce[i])
+        i = i + 1
+    }
+    .Some(buf)
+}
+
+pub fn end_payload(total_records: u64, total_bytes: u64, sparse_runs: u32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u64_le(mut buf, total_records)
+    push_u64_le(mut buf, total_bytes)
+    push_u32_le(mut buf, sparse_runs)
+    buf
+}
+
+pub fn error_payload(stage: u32, win32_error: u32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u32_le(mut buf, stage)
+    push_u32_le(mut buf, win32_error)
+    buf
+}
+
+// MFT_CHUNK payload: u64 first_record, then raw records.
+pub fn chunk_payload(first_record: u64, records: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u64_le(mut buf, first_record)
+    let i: u64 = 0
+    while i < records.len() {
+        buf.push(records[i])
+        i = i + 1
+    }
+    buf
+}
+
+pub fn write_all(pipe: WinHandle, buf: [u8]) -> bool needs { Kernel32 } {
+    let sent: u64 = 0
+    while sent < buf.len() {
+        let remaining = buf.len() - sent
+        let this_write = if remaining > 1_048_576 { 1_048_576 } else { remaining }
+        // Scratch copy of exactly the unsent window (see header note).
+        let scratch = zeros(this_write)
+        let i: u64 = 0
+        while i < this_write {
+            scratch[i] = buf[sent + i]
+            i = i + 1
+        }
+        let written: u32 = 0
+        let ok = Kernel32.write_file(pipe, scratch, this_write.to_u32(), mut written, .None)
+        if ok == 0 || written == 0u32 {
+            return false // ERROR_BROKEN_PIPE = parent cancelled: exit
+        }
+        sent = sent + written.to_u64()
+    }
+    true
+}
+
+pub fn send_frame(pipe: WinHandle, frame_type: u8, seq: u32, payload: [u8]) -> bool needs { Kernel32 } {
+    if payload.len() > MAX_FRAME_PAYLOAD {
+        return false
+    }
+    let header = frame_header(frame_type, seq, payload.len().to_u32())
+    if !write_all(pipe, header) {
+        return false
+    }
+    write_all(pipe, payload)
+}
+
+pub fn send_error(pipe: WinHandle, stage: u32, win32_error: u32) needs { Kernel32 } {
+    let _ = send_frame(pipe, FRAME_ERROR, 0u32, error_payload(stage, win32_error))
+}
+
+// ---------------------------------------------------------------------------
+// FFI read loop (docs §5). Typed skeleton, UNCOMPILED-ON-WINDOWS.
+// Returns 0 on success, else the failing stage (also sent as
+// FRAME_ERROR when the pipe is up). Caller has already connected the
+// pipe and sent HELLO; argv validation is spikes/mft-helper's schema.
+// ---------------------------------------------------------------------------
+
+pub fn utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+// Seek + read exactly len bytes into dst[dst_off..]. Short reads loop
+// through a scratch buffer (same @ptr offset reason as write_all).
+// A 0-byte read mid-extent is an error, never zero-fill: only planner-
+// marked sparse segments may be zeros.
+pub fn read_exact_at(
+    vol: WinHandle,
+    offset: u64,
+    mut dst: Vec<u8>,
+    dst_off: u64,
+    len: u64,
+) -> (bool, u32) needs { Kernel32 } {
+    if dst_off + len > dst.len() {
+        return (false, 0u32)
+    }
+    let new_pos: i64 = 0
+    let ok = Kernel32.set_file_pointer_ex(vol, offset.to_i64(), mut new_pos, FILE_BEGIN)
+    if ok == 0 {
+        return (false, Kernel32.get_last_error())
+    }
+    let got: u64 = 0
+    while got < len {
+        let remaining = len - got
+        let this_read = if remaining > 1_048_576 { 1_048_576 } else { remaining }
+        let scratch = zeros(this_read)
+        let read: u32 = 0
+        let rok = Kernel32.read_file(vol, mut scratch, this_read.to_u32(), mut read, .None)
+        if rok == 0 {
+            return (false, Kernel32.get_last_error())
+        }
+        if read == 0u32 {
+            return (false, 0u32) // EOF mid-extent: stage error upstream
+        }
+        let i: u64 = 0
+        while i < read.to_u64() {
+            dst[dst_off + got + i] = scratch[i]
+            i = i + 1
+        }
+        got = got + read.to_u64()
+    }
+    (true, 0u32)
+}
+
+pub fn query_geometry(vol: WinHandle) -> (Option<VolumeGeometry>, u32, u32) needs { Kernel32 } {
+    let buf = zeros(VOLUME_DATA_BYTES)
+    let returned: u32 = 0
+    let ok = Kernel32.device_io_control_bytes(
+        vol,
+        FSCTL_GET_NTFS_VOLUME_DATA,
+        .None,
+        0u32,
+        mut buf,
+        VOLUME_DATA_BYTES.to_u32(),
+        mut returned,
+        .None,
+    )
+    if ok == 0 {
+        return (.None, GEO_SHORT_BUFFER, Kernel32.get_last_error())
+    }
+    let parsed = parse_volume_data(buf, returned.to_u64())
+    (parsed.0, parsed.1, 0u32)
+}
+
+// The helper sequence. volume_path is "\\?\Volume{<guid>}" built by the
+// caller from the validated argv GUID — no trailing backslash (that
+// would open the root directory, not the volume).
+pub fn helper_stream(pipe: WinHandle, volume_path: str) -> u32 needs { Kernel32 } {
+    // Step 2: open volume read-only, share R|W, never lock/dismount.
+    let path_w = utf16_nul(volume_path)
+    let vol = Kernel32.create_file_w(
+        path_w,
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        .None,
+        OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN,
+        .None,
+    )
+    if handle_is_invalid(vol) {
+        let err = Kernel32.get_last_error()
+        send_error(pipe, STAGE_VOLUME_OPEN, err)
+        return STAGE_VOLUME_OPEN
+    }
+
+    // Step 3: geometry, validated before any derived offset is used.
+    let geo_result = query_geometry(vol)
+    let geo = match geo_result.0 {
+        .Some(g) => g
+        .None => {
+            send_error(pipe, STAGE_VOLUME_DATA, geo_result.2)
+            let _ = Kernel32.close_handle(vol)
+            return STAGE_VOLUME_DATA
+        }
+    }
+    if !send_frame(pipe, FRAME_VOLUME_INFO, 0u32, volume_info_payload(geo)) {
+        let _ = Kernel32.close_handle(vol)
+        return STAGE_PIPE_WRITE
+    }
+
+    // Step 4: bootstrap record 0 at mft_byte_offset.
+    let record_size = geo.bytes_per_file_record.to_u64()
+    let rec0 = zeros(record_size)
+    let boot_read = read_exact_at(vol, geo.mft_byte_offset, mut rec0, 0, record_size)
+    if !boot_read.0 {
+        send_error(pipe, STAGE_BOOTSTRAP_READ, boot_read.1)
+        let _ = Kernel32.close_handle(vol)
+        return STAGE_BOOTSTRAP_READ
+    }
+
+    // Step 5: runlist -> extents -> plan. Coverage failure here is the
+    // $ATTRIBUTE_LIST gate (docs §6): fall back to walk, never stitch.
+    let boot = match extract_mft_runlist(rec0, geo.bytes_per_sector.to_u64()).0 {
+        .Some(b) => b
+        .None => {
+            send_error(pipe, STAGE_RUNLIST, 0u32)
+            let _ = Kernel32.close_handle(vol)
+            return STAGE_RUNLIST
+        }
+    }
+    let runs = match decode_runlist(boot.runlist) {
+        .Some(r) => r
+        .None => {
+            send_error(pipe, STAGE_RUNLIST, 0u32)
+            let _ = Kernel32.close_handle(vol)
+            return STAGE_RUNLIST
+        }
+    }
+    let extents = match runs_to_extents(
+        runs,
+        geo.bytes_per_cluster.to_u64(),
+        geo.total_clusters,
+        geo.mft_valid_data_length,
+    ) {
+        .Some(e) => e
+        .None => {
+            send_error(pipe, STAGE_RUNLIST, 0u32)
+            let _ = Kernel32.close_handle(vol)
+            return STAGE_RUNLIST
+        }
+    }
+    let plan = match stream_plan_new(move extents, geo) {
+        .Some(p) => p
+        .None => {
+            send_error(pipe, STAGE_RUNLIST, 0u32)
+            let _ = Kernel32.close_handle(vol)
+            return STAGE_RUNLIST
+        }
+    }
+
+    // Step 6: stream chunks. Buffer starts zeroed so sparse segments
+    // are correct by construction; real segments read_exact over them.
+    let cursor = stream_cursor_new()
+    let seq: u32 = 1u32
+    while true {
+        let chunk = match stream_next(plan.clone(), mut cursor) {
+            .Some(c) => c
+            .None => break
+        }
+        let buf = zeros(chunk.byte_length)
+        let s: u64 = 0
+        while s < chunk.segments.len() {
+            let seg = chunk.segments[s].clone()
+            if !seg.sparse {
+                let r = read_exact_at(vol, seg.byte_offset, mut buf, seg.dst_offset, seg.byte_length)
+                if !r.0 {
+                    send_error(pipe, STAGE_STREAM_READ, r.1)
+                    let _ = Kernel32.close_handle(vol)
+                    return STAGE_STREAM_READ
+                }
+            }
+            s = s + 1
+        }
+        if !send_frame(pipe, FRAME_MFT_CHUNK, seq, chunk_payload(chunk.first_record, buf)) {
+            let _ = Kernel32.close_handle(vol)
+            return STAGE_PIPE_WRITE
+        }
+        seq = seq + 1u32
+    }
+
+    // Step 7: END with totals the parent cross-checks.
+    if cursor.next_record != plan.total_records {
+        send_error(pipe, STAGE_STREAM_READ, 0u32)
+        let _ = Kernel32.close_handle(vol)
+        return STAGE_STREAM_READ
+    }
+    let end_ok = send_frame(
+        pipe,
+        FRAME_END,
+        0u32,
+        end_payload(plan.total_records, plan.total_bytes, plan.sparse_runs),
+    )
+    let _ = Kernel32.close_handle(vol)
+    if !end_ok {
+        return STAGE_PIPE_WRITE
+    }
+    0u32
+}
+
+// CI smoke contract (same as other FFI spikes): tick=<n> proves the
+// kernel32 link on the Windows runner before any volume is touched.
+// On Linux the stub returns 0 and the dev build still links/runs.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Kernel32 } {
+        let tick = Kernel32.get_tick_count64()
+        let pid = Kernel32.get_current_process_id()
+        std.sys.Stdio.write_out("tick=$tick pid=$pid mft-live-helper spike\n")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure logic only, runnable on Linux. Synthetic geometry buffers,
+// synthetic record 0 with real fixup, synthetic fragmented volume image.
+// ---------------------------------------------------------------------------
+
+pub fn put_u16_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+}
+
+pub fn put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn put_i64_le(mut buf: Vec<u8>, off: u64, v: i64) {
+    let bits = v.to_u64()
+    let i: u64 = 0
+    while i < 8 {
+        buf[off + i] = ((bits >> (i * 8)) & 0xFFu64).to_u8()
+        i = i + 1
+    }
+}
+
+// 512 B sectors, 4 KiB clusters, 1 KiB records, 256 MiB $MFT.
+pub fn fixture_geometry_buf() -> Vec<u8> {
+    let buf = zeros(VOLUME_DATA_BYTES)
+    put_i64_le(mut buf, 0, 0x1234_5678_9ABC_DEF0i64)
+    put_i64_le(mut buf, 8, 500_118_192)
+    put_i64_le(mut buf, 16, 62_514_774)
+    put_i64_le(mut buf, 24, 10_000_000)
+    put_i64_le(mut buf, 32, 1_000)
+    put_u32_le(mut buf, 40, 512u32)
+    put_u32_le(mut buf, 44, 4096u32)
+    put_u32_le(mut buf, 48, 1024u32)
+    put_u32_le(mut buf, 52, 0u32)
+    put_i64_le(mut buf, 56, 268_435_456)
+    put_i64_le(mut buf, 64, 786_432)
+    put_i64_le(mut buf, 72, 2)
+    put_i64_le(mut buf, 80, 786_432)
+    put_i64_le(mut buf, 88, 8_589_934)
+    buf
+}
+
+pub fn test_geo(total_records: u64, record_size: u32) -> VolumeGeometry {
+    VolumeGeometry {
+        volume_serial: 1,
+        number_sectors: 1_000_000,
+        total_clusters: 125_000,
+        free_clusters: 1_000,
+        total_reserved: 0,
+        bytes_per_sector: 512u32,
+        bytes_per_cluster: 4096u32,
+        bytes_per_file_record: record_size,
+        clusters_per_file_record: 0u32,
+        mft_valid_data_length: total_records * record_size.to_u64(),
+        mft_start_lcn: 100,
+        mft2_start_lcn: 2,
+        mft_zone_start: 100,
+        mft_zone_end: 10_000,
+        volume_bytes: 125_000 * 4096,
+        free_bytes: 1_000 * 4096,
+        sectors_per_cluster: 8,
+        mft_byte_offset: 100 * 4096,
+        mft_record_count: total_records,
+    }
+}
+
+// Synthetic record 0: 1024 B, 512 B sectors, USA at 48, attrs at 56,
+// optional $ATTRIBUTE_LIST, then unnamed $DATA (non-resident unless
+// resident=true) carrying `runlist`, end marker, real fixup applied.
+pub fn fixture_record0(runlist: [u8], with_attr_list: bool, resident: bool) -> Vec<u8> {
+    let buf = zeros(1024)
+    buf[0] = 0x46u8 // F
+    buf[1] = 0x49u8 // I
+    buf[2] = 0x4Cu8 // L
+    buf[3] = 0x45u8 // E
+    put_u16_le(mut buf, 4, 48u32) // usa_off
+    put_u16_le(mut buf, 6, 3u32) // usa_count = 2 sectors + 1
+    put_u16_le(mut buf, 16, 7u32) // sequence
+    put_u16_le(mut buf, 18, 1u32) // link count
+    put_u16_le(mut buf, 20, 56u32) // attrs_off
+    put_u16_le(mut buf, 22, 1u32) // flags: in use
+    let pos: u64 = 56
+    if with_attr_list {
+        put_u32_le(mut buf, pos, AT_ATTR_LIST)
+        put_u32_le(mut buf, pos + 4, 24u32)
+        pos = pos + 24
+    }
+    let data_len = 64 + ((runlist.len() + 7) / 8) * 8
+    put_u32_le(mut buf, pos, AT_DATA)
+    put_u32_le(mut buf, pos + 4, data_len.to_u32())
+    buf[pos + 8] = if resident { 0u8 } else { 1u8 }
+    buf[pos + 9] = 0u8 // unnamed
+    put_u16_le(mut buf, pos + 32, 64u32) // runlist_off
+    put_i64_le(mut buf, pos + 40, 268_435_456) // allocated
+    put_i64_le(mut buf, pos + 48, 268_435_456) // real
+    let i: u64 = 0
+    while i < runlist.len() {
+        buf[pos + 64 + i] = runlist[i]
+        i = i + 1
+    }
+    let end_pos = pos + data_len
+    put_u32_le(mut buf, end_pos, AT_END)
+    put_u32_le(mut buf, end_pos + 4, 8u32)
+    put_u32_le(mut buf, 24, (end_pos + 8).to_u32()) // bytes_used
+    // Fixup: save sector tails into USA, stamp USN over them.
+    buf[510] = 0xABu8
+    buf[511] = 0xCDu8
+    put_u16_le(mut buf, 48, 0x2A2Au32) // USN
+    put_u16_le(mut buf, 50, rd_u16(buf, 510))
+    put_u16_le(mut buf, 52, rd_u16(buf, 1022))
+    put_u16_le(mut buf, 510, 0x2A2Au32)
+    put_u16_le(mut buf, 1022, 0x2A2Au32)
+    buf
+}
+
+test "geometry parses and volume_info payload packs fields" {
+    let parsed = parse_volume_data(fixture_geometry_buf(), 96)
+    assert parsed.1 == GEO_OK
+    match parsed.0 {
+        .Some(g) => {
+            assert g.mft_record_count == 262_144
+            assert g.mft_byte_offset == 786_432 * 4096
+            let payload = volume_info_payload(g)
+            assert payload.len() == 60
+            assert rd_u64(payload, 8) == 62_514_774 // total_clusters
+            assert rd_u32(payload, 28) == 4096u32 // bytes_per_cluster
+            assert rd_u64(payload, 52) == 262_144 // record count
+        }
+        .None => assert false
+    }
+}
+
+test "geometry rejects short/bad-sector/mft-outside" {
+    assert parse_volume_data(fixture_geometry_buf(), 95).1 == GEO_SHORT_BUFFER
+    let buf = fixture_geometry_buf()
+    put_u32_le(mut buf, 40, 1024u32)
+    assert parse_volume_data(buf, 96).1 == GEO_BAD_SECTOR
+    let buf2 = fixture_geometry_buf()
+    put_i64_le(mut buf2, 64, 62_514_774)
+    assert parse_volume_data(buf2, 96).1 == GEO_BAD_MFT
+    assert parse_volume_data(zeros(96), 96).1 == GEO_BAD_SECTOR
+}
+
+test "bootstrap extracts runlist, reports attr list" {
+    // Run: len 0x10000 clusters at LCN 786432 = 0xC0000.
+    // header 0x32 (len 2B, off 3B): len 00 00? use len 65536 needs 3B.
+    // header 0x33: len 00 00 01, delta 00 00 0C, terminator 00.
+    let runlist: Vec<u8> = [0x33u8, 0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x0Cu8, 0x00u8]
+    let rec = fixture_record0(runlist, false, false)
+    let got = extract_mft_runlist(rec, 512)
+    assert got.1 == BOOT_OK
+    match got.0 {
+        .Some(b) => {
+            assert !b.has_attr_list
+            assert b.data_real == 268_435_456
+            assert b.runlist[0] == 0x33u8
+            match decode_runlist(b.runlist) {
+                .Some(runs) => {
+                    assert runs.len() == 1
+                    assert runs[0].lcn == 786_432
+                    assert runs[0].length_clusters == 65_536
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let rec2 = fixture_record0(runlist, true, false)
+    match extract_mft_runlist(rec2, 512).0 {
+        .Some(b) => assert b.has_attr_list
+        .None => assert false
+    }
+}
+
+test "bootstrap rejects bad sig, fixup, resident, truncated" {
+    let runlist: Vec<u8> = [0x11u8, 0x01u8, 0x01u8, 0x00u8]
+    let rec = fixture_record0(runlist, false, false)
+    rec[0] = 0x42u8 // BAAD shape
+    assert extract_mft_runlist(rec, 512).1 == BOOT_BAD_SIG
+
+    let rec2 = fixture_record0(runlist, false, false)
+    rec2[510] = 0xFFu8 // corrupt sector trailer
+    assert extract_mft_runlist(rec2, 512).1 == BOOT_FIXUP
+
+    let rec3 = fixture_record0(runlist, false, true)
+    assert extract_mft_runlist(rec3, 512).1 == BOOT_RESIDENT_DATA
+
+    assert extract_mft_runlist([0x46u8, 0x49u8], 512).1 == BOOT_TRUNCATED
+    assert extract_mft_runlist(zeros(1024), 512).1 == BOOT_BAD_SIG
+}
+
+test "fixup restores sector tail bytes" {
+    let runlist: Vec<u8> = [0x11u8, 0x01u8, 0x01u8, 0x00u8]
+    let rec = fixture_record0(runlist, false, false)
+    assert rd_u16(rec, 510) == 0x2A2Au32 // stamped on disk
+    assert apply_fixup(mut rec, 512) == BOOT_OK
+    assert rec[510] == 0xABu8
+    assert rec[511] == 0xCDu8
+}
+
+test "extents coverage gate rejects under-cover and past-volume" {
+    // Covers exactly 256 MiB at cluster 4096.
+    let runs: Vec<Run> = [Run { lcn: 786_432, length_clusters: 65_536 }]
+    match runs_to_extents(runs, 4096, 62_514_774, 268_435_456) {
+        .Some(e) => {
+            assert e.len() == 1
+            assert e[0].byte_offset == 786_432 * 4096
+            assert e[0].byte_length == 268_435_456
+        }
+        .None => assert false
+    }
+    // Under-cover: the $ATTRIBUTE_LIST base-runlist failure shape.
+    let short: Vec<Run> = [Run { lcn: 786_432, length_clusters: 1_000 }]
+    assert runs_to_extents(short, 4096, 62_514_774, 268_435_456) == .None
+    // Past end of volume.
+    let past: Vec<Run> = [Run { lcn: 62_514_774, length_clusters: 1 }]
+    assert runs_to_extents(past, 4096, 62_514_774, 4096) == .None
+}
+
+test "planner chunks contiguous with exact tail" {
+    let total = records_per_chunk(1024) + 5
+    let extents: Vec<Extent> = [
+        Extent { byte_offset: 409_600, byte_length: (total + 100) * 1024, sparse: false },
+    ]
+    let plan = match stream_plan_new(move extents, test_geo(total, 1024u32)) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return
+        }
+    }
+    let cursor = stream_cursor_new()
+    match stream_next(plan.clone(), mut cursor) {
+        .Some(c) => {
+            assert c.first_record == 0
+            assert c.record_count == records_per_chunk(1024)
+            assert c.byte_length == CHUNK_BYTES
+            assert c.segments.len() == 1
+            assert c.segments[0].dst_offset == 0
+        }
+        .None => assert false
+    }
+    match stream_next(plan.clone(), mut cursor) {
+        .Some(c) => {
+            assert c.first_record == records_per_chunk(1024)
+            assert c.record_count == 5
+            assert c.byte_length == 5_120
+            // Segment continues inside the extent, capped at total:
+            // never streams the 100 records of cluster rounding.
+            assert c.segments[0].byte_offset == 409_600 + CHUNK_BYTES
+            assert c.segments[0].byte_length == 5_120
+        }
+        .None => assert false
+    }
+    assert stream_done(plan.clone(), cursor)
+    assert stream_next(plan.clone(), mut cursor) == .None
+    assert cursor.chunks_emitted == 2
+}
+
+test "planner spans extents and sparse in one chunk" {
+    let extents: Vec<Extent> = [
+        Extent { byte_offset: 40_960, byte_length: 4_096, sparse: false },
+        Extent { byte_offset: 0, byte_length: 4_096, sparse: true },
+        Extent { byte_offset: 81_920, byte_length: 8_192, sparse: false },
+    ]
+    let plan = match stream_plan_new(move extents, test_geo(16, 1024u32)) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert plan.sparse_runs == 1u32
+    let cursor = stream_cursor_new()
+    match stream_next(plan.clone(), mut cursor) {
+        .Some(c) => {
+            assert c.record_count == 16
+            assert c.segments.len() == 3
+            assert c.segments[0].dst_offset == 0
+            assert c.segments[1].dst_offset == 4_096
+            assert c.segments[1].sparse
+            assert c.segments[2].dst_offset == 8_192
+            assert c.segments[2].byte_offset == 81_920
+            let sum: u64 = 0
+            let i: u64 = 0
+            while i < c.segments.len() {
+                sum = sum + c.segments[i].byte_length
+                i = i + 1
+            }
+            assert sum == c.byte_length
+        }
+        .None => assert false
+    }
+}
+
+test "assemble synthetic fragmented volume byte-exact" {
+    // Volume image 128 KiB, byte i = i % 251 (never 0-aligned pattern).
+    let volume = zeros(131_072)
+    let i: u64 = 0
+    while i < volume.len() {
+        volume[i] = (i % 251).to_u8()
+        i = i + 1
+    }
+    let extents: Vec<Extent> = [
+        Extent { byte_offset: 40_960, byte_length: 4_096, sparse: false },
+        Extent { byte_offset: 0, byte_length: 4_096, sparse: true },
+        Extent { byte_offset: 81_920, byte_length: 8_192, sparse: false },
+    ]
+    let plan = match stream_plan_new(move extents, test_geo(16, 1024u32)) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return
+        }
+    }
+    match stream_assemble(plan.clone(), volume) {
+        .Some(out) => {
+            assert out.len() == 16_384
+            let j: u64 = 0
+            while j < 4_096 {
+                assert out[j] == volume[40_960 + j]
+                assert out[4_096 + j] == 0u8 // sparse zero-filled
+                j = j + 1
+            }
+            let k: u64 = 0
+            while k < 8_192 {
+                assert out[8_192 + k] == volume[81_920 + k]
+                k = k + 1
+            }
+        }
+        .None => assert false
+    }
+    // Segment past the image rejects, never fabricates.
+    let bad: Vec<Extent> = [
+        Extent { byte_offset: 999_999, byte_length: 4_096, sparse: false },
+    ]
+    let bad_plan = match stream_plan_new(move bad, test_geo(4, 1024u32)) {
+        .Some(p) => p
+        .None => {
+            assert false
+            return
+        }
+    }
+    assert stream_assemble(bad_plan, volume) == .None
+}
+
+test "frame header and payloads layout" {
+    let header = frame_header(FRAME_MFT_CHUNK, 7u32, 100u32)
+    assert header.len() == 16
+    assert rd_u32(header, 0) == FRAME_MAGIC
+    assert header[4] == FRAME_MFT_CHUNK
+    assert rd_u32(header, 8) == 7u32
+    assert rd_u32(header, 12) == 100u32
+
+    let nonce = zeros(16)
+    match hello_payload(4242u32, nonce) {
+        .Some(p) => {
+            assert p.len() == 24
+            assert rd_u32(p, 0) == PROTO_VERSION
+            assert rd_u32(p, 4) == 4242u32
+        }
+        .None => assert false
+    }
+    assert hello_payload(1u32, [1u8, 2u8]) == .None
+
+    let end = end_payload(262_144, 268_435_456, 2u32)
+    assert end.len() == 20
+    assert rd_u64(end, 0) == 262_144
+    assert rd_u32(end, 16) == 2u32
+
+    let err = error_payload(STAGE_STREAM_READ, ERROR_BROKEN_PIPE)
+    assert rd_u32(err, 0) == STAGE_STREAM_READ
+    assert rd_u32(err, 4) == 109u32
+
+    let chunk = chunk_payload(4096, [9u8, 8u8, 7u8])
+    assert chunk.len() == 11
+    assert rd_u64(chunk, 0) == 4096
+    assert chunk[8] == 9u8
+}
+
+test "plan rejects empty and under-covered" {
+    let empty: Vec<Extent> = []
+    assert stream_plan_new(move empty, test_geo(10, 1024u32)) == .None
+    let small: Vec<Extent> = [
+        Extent { byte_offset: 0, byte_length: 1_024, sparse: false },
+    ]
+    assert stream_plan_new(move small, test_geo(10, 1024u32)) == .None
+    let ok: Vec<Extent> = [
+        Extent { byte_offset: 0, byte_length: 10_240, sparse: false },
+    ]
+    assert stream_plan_new(move ok, test_geo(0, 1024u32)) == .None
+}

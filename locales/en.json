@@ -173,5 +173,8 @@
   "bench.runs_line": "Runs (ms): {runs} · min {min} · max {max}",
   "bench.unstable": "Warning: totals changed between runs — the folder changed during benchmarking.",
   "error.runs_value": "Invalid --runs value '{value}' (expected 1-21).",
-  "scan.allocated": "Allocated on disk: {size} ({bytes} bytes, {source})"
+  "scan.allocated": "Allocated on disk: {size} ({bytes} bytes, {source})",
+  "search.age_unknown": "Note: {count} matching files had unknown age and were skipped by --older-than.",
+  "error.fast_unavailable": "Fast scan (MFT) could not run here. Falling back to Standard scan (folder walk) — slower, same answers.",
+  "error.fast_declined": "Admin permission was declined, so Fast scan cannot read the NTFS MFT. Falling back to Standard scan (folder walk) — slower, same answers."
 }

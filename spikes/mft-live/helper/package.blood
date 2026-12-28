@@ -1,0 +1,34 @@
+// FaislaDisk MFT live helper read-loop spike — Sprint 7 Lane 2.
+// Lives in spikes/mft-live/helper/ as its own package so it cannot
+// collide with Lane 1's parent-side package in spikes/mft-live/;
+// integration merges both into app/ (one binary, ADR-005).
+// Helper side only: geometry query + $MFT bootstrap + chunk streaming
+// (docs/MFT_HELPER.md §5 steps 2-7). Symbol list is the audit surface:
+// read-only volume open, one query IOCTL, seek/read, pipe write — no
+// write/delete/lock/dismount symbol exists in this package. WriteFile
+// is the pipe client only; the volume handle is GENERIC_READ.
+// ffi_stub.c is Linux/macOS-only sentinels (docs/WIN_FFI_PATH.md pattern)
+// so dev builds link; on Windows the symbols come from real kernel32.
+Package {
+    name: "mft-live-helper"
+    version: "0.1.0"
+    entry: "mftlivehelper.main"
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW",
+            "CloseHandle",
+            "GetLastError",
+            "GetCurrentProcessId",
+            "GetTickCount64",
+            "DeviceIoControl",
+            "SetFilePointerEx",
+            "ReadFile",
+            "WriteFile",
+        ]
+        linux: Link { c_sources: ["ffi_stub.c"] }
+        macos: Link { c_sources: ["ffi_stub.c"] }
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}
