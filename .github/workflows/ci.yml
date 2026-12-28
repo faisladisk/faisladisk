@@ -190,8 +190,8 @@ jobs:
           if ($e1.Code -ne 2) { throw "scan-no-path exit $($e1.Code), want 2" }
           $e2 = Invoke-Smoke @("scan", "$tree\does-not-exist")
           if ($e2.Code -ne 2) { throw "scan-missing exit $($e2.Code), want 2" }
-          "Smoke OK"
-          | Tee-Object -Append diag/smoke.log
+          "Smoke OK" | Tee-Object -Append diag/smoke.log
+                    exit 0
 
       # ---- FFI spike: NON-BLOCKING jab tak link+smoke proven nahi ----
       - name: FFI spike check + link + smoke (non-blocking)
