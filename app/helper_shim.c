@@ -185,7 +185,8 @@ static int fd_overlapped_event(OVERLAPPED *ov, uint32_t *win32_error) {
 
 /* Bounded overlapped ConnectNamedPipe. ERROR_PIPE_CONNECTED (helper
  * connected before ConnectNamedPipe was issued) is success. */
-int fd_pipe_connect_overlapped(uint64_t pipe_handle, uint32_t timeout_ms,
+int fd_pipe_connect_overlapped(uint64_t pipe_handle, uint32_t helper_pid,
+                               uint32_t timeout_ms,
                                uint32_t *win32_error) {
     if (win32_error == NULL) {
         return -1;
@@ -193,6 +194,9 @@ int fd_pipe_connect_overlapped(uint64_t pipe_handle, uint32_t timeout_ms,
     if (timeout_ms == 0) {
         *win32_error = WAIT_TIMEOUT;
         return 0;
+    }
+    if (timeout_ms == INFINITE) {
+        timeout_ms = 30000u;
     }
     HANDLE pipe = (HANDLE)(uintptr_t)pipe_handle;
     OVERLAPPED ov;
@@ -209,9 +213,44 @@ int fd_pipe_connect_overlapped(uint64_t pipe_handle, uint32_t timeout_ms,
             *win32_error = 0;
             result = 1;
         } else if (error == ERROR_IO_PENDING) {
-            DWORD bytes = 0;
-            result = fd_wait_overlapped(pipe, &ov, timeout_ms, &bytes,
-                                        win32_error);
+            /* Wait on connect completion OR helper exit: a helper that
+             * dies before connecting (bad argv, AV kill) must fail the
+             * parent fast, not burn the full 30 s watchdog. OpenProcess
+             * may fail (already exited / access) — then plain wait. */
+            HANDLE helper = helper_pid
+                ? OpenProcess(SYNCHRONIZE, FALSE, (DWORD)helper_pid)
+                : NULL;
+            if (helper == NULL) {
+                DWORD bytes = 0;
+                result = fd_wait_overlapped(pipe, &ov, timeout_ms, &bytes,
+                                            win32_error);
+            } else {
+                HANDLE waits[2] = {ov.hEvent, helper};
+                DWORD wait = WaitForMultipleObjects(2, waits, FALSE,
+                                                    (DWORD)timeout_ms);
+                if (wait == WAIT_OBJECT_0) {
+                    DWORD bytes = 0;
+                    if (GetOverlappedResult(pipe, &ov, &bytes, FALSE)) {
+                        *win32_error = 0;
+                        result = 1;
+                    } else {
+                        *win32_error = (uint32_t)GetLastError();
+                        result = -1;
+                    }
+                } else {
+                    DWORD wait_error = (wait == WAIT_TIMEOUT)
+                                           ? (DWORD)WAIT_TIMEOUT
+                                           : (wait == WAIT_OBJECT_0 + 1)
+                                                 ? (DWORD)ERROR_BROKEN_PIPE
+                                                 : GetLastError();
+                    CancelIoEx(pipe, &ov);
+                    DWORD drained = 0;
+                    (void)GetOverlappedResult(pipe, &ov, &drained, TRUE);
+                    *win32_error = (uint32_t)wait_error;
+                    result = (wait == WAIT_TIMEOUT) ? 0 : -1;
+                }
+                CloseHandle(helper);
+            }
         } else {
             *win32_error = (uint32_t)error;
             result = -1;
@@ -297,9 +336,11 @@ int fd_shell_execute_runas(const uint16_t *file, const uint16_t *parameters,
     return 0;
 }
 
-int fd_pipe_connect_overlapped(uint64_t pipe_handle, uint32_t timeout_ms,
+int fd_pipe_connect_overlapped(uint64_t pipe_handle, uint32_t helper_pid,
+                               uint32_t timeout_ms,
                                uint32_t *win32_error) {
     (void)pipe_handle;
+    (void)helper_pid;
     (void)timeout_ms;
     if (win32_error) *win32_error = FD_STUB_ERROR;
     return -1;

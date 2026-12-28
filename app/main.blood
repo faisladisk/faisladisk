@@ -666,10 +666,13 @@ fn root_components(path: str) -> Option<Vec<str>> {
     .Some(parts)
 }
 
-fn fast_attempt(p: Parsed) -> FastAttempt needs { ParentKernel32, ParentShim, std.sys.Clock } {
+fn fast_attempt(p: Parsed) -> FastAttempt needs { ParentKernel32, ParentShim, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     let comps = match root_components(p.path.clone()) {
         .Some(c) => c,
-        .None => return FastAttempt { notice_key: "error.fast_unavailable" },
+        .None => {
+            parent_debug("root_components", 0u32)
+            return FastAttempt { notice_key: "error.fast_unavailable" }
+        },
     }
     let timer = std.time.Timer.start()
     let outcome = parent_try_fast(p.path.clone())
@@ -677,6 +680,7 @@ fn fast_attempt(p: Parsed) -> FastAttempt needs { ParentKernel32, ParentShim, st
         return FastAttempt { notice_key: outcome.reason_key.clone() }
     }
     if outcome.record_size == 0 {
+        parent_debug("record_size_zero", 0u32)
         return FastAttempt { notice_key: "error.fast_unavailable" }
     }
     let records: Vec<MftRecord> = []
@@ -692,10 +696,16 @@ fn fast_attempt(p: Parsed) -> FastAttempt needs { ParentKernel32, ParentShim, st
         }
         first = first + chunk.len() / outcome.record_size
     }
+    let unresolved_ext = mft_merge_extensions(mut records)
+    parent_debug_value("mft_unresolved_extensions", unresolved_ext)
     let m = mft_build(records, comps, p.path.clone(), p.top)
-    if !m.ok || !m.root_found || m.attr_list_records > 0 {
-        // attr_list > 0: extension merging incomplete, allocated would
-        // undercount — honest Standard fallback (docs/SPRINT7.md).
+    parent_debug_value("mft_attr_list_records", m.attr_list_records)
+    if !m.ok || !m.root_found || unresolved_ext > 0 {
+        parent_debug_value("mft_build_gate", m.attr_list_records)
+        parent_debug_value("mft_root_found", if m.root_found { 1 } else { 0 })
+        // Extension records merged above; fall back only when an
+        // extension's base is missing (allocated could undercount).
+        // Attr-list presence alone is normal on real NTFS volumes.
         return FastAttempt { notice_key: "error.fast_unavailable" }
     }
     FastAttempt {
@@ -753,9 +763,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
         // Same-binary elevated helper (ADR-005): re-invoked by the
         // parent via UAC; strict argv inside helper_run, zero commands.
         if argv.len() > 0 && argv[0] == "--elevated-helper" {
-            let rest: Vec<str> = []
-            for i in 1..argv.len() { rest.push(argv[i].clone()) }
-            let hcode = helper_run(rest)
+            // helper_run/wire_parse_helper_argv expect the full argv
+            // INCLUDING "--elevated-helper" at [0] (9 tokens). Stripping
+            // it here made every elevated helper exit bad-argv (2)
+            // before connecting — the Sprint 7 N4200 fallback bug.
+            let hcode = helper_run(argv.clone())
             let code: u8 = if hcode == 0 { 0 } else if hcode > 0 && hcode < 256 { hcode.to_u8() } else { 1 }
             return code
         }

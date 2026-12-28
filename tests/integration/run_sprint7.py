@@ -13,8 +13,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]; BIN=ROOT/"app"/"faisladisk"
 RESULTS=Path(__file__).with_name("RESULTS_SPRINT7.md"); checks=[]
 def record(n,s,d): checks.append((n,s,d)); print(f"[{s}] {n}: {d}")
-def run(a):
- p=subprocess.run([str(BIN)]+a,capture_output=True,text=True,timeout=120); return p.returncode,p.stdout,p.stderr
+def run(a,env=None):
+ e=dict(os.environ); e.update(env or {})
+ p=subprocess.run([str(BIN)]+a,capture_output=True,text=True,timeout=120,env=e); return p.returncode,p.stdout,p.stderr
 def totals(out):
  m=re.search(r"files=(\d+) unique_files=(\d+) dirs=(\d+) symlinks=(\d+) others=(\d+) skipped=(\d+) zero_byte_files=(\d+)",out)
  b=re.search(r"total_unique=.*?(\d+) bytes\)",out); a=re.search(r"total_apparent=.*?(\d+) bytes\)",out)
@@ -77,6 +78,22 @@ def main():
    record("elevated helper entry","PENDING","--elevated-helper unknown command; helper wiring not in binary yet")
   else:
    record("elevated helper entry","PASS" if rc_h==2 else "FAIL",f"rc={rc_h} bad-args must exit 2, never run: {(err_h or out_h).strip()[:100]}")
+  # ---- FAISLADISK_DEBUG diagnostics (stage+code only, no paths/nonce) ----
+  rc_d,out_d,err_d=run(["scan",str(t),"--fast"],env={"FAISLADISK_DEBUG":"1"})
+  dbg=[l for l in err_d.splitlines() if l.startswith("faisladisk-debug ")]
+  record("debug env emits stage lines","PASS" if rc_d==0 and dbg and all(re.fullmatch(r"faisladisk-debug stage=[a-z_]+ (win32_error|value)=\d+",l) for l in dbg) else "FAIL",
+   f"rc={rc_d} debug={dbg[:4]}")
+  record("debug lines leak no path/nonce","PASS" if dbg and str(t) not in "\n".join(dbg) and "pipe" not in "\n".join(dbg) else "FAIL",
+   "debug lines carry stage+code/count only")
+  rc_n,out_n,err_n=run(["scan",str(t),"--fast"],env={"FAISLADISK_DEBUG":"0"})
+  record("debug off by default","PASS" if "faisladisk-debug" not in err_n else "FAIL","no debug lines without FAISLADISK_DEBUG=1")
+  # Regression: main must pass full argv incl. --elevated-helper to
+  # helper_run (stripping it made every elevated helper exit 2).
+  # Valid argv off-Windows exits 8; on Windows it would try the pipe,
+  # so only assert the exact code off-Windows.
+  if sys.platform != "win32":
+   rc_v,_,_=run(["--elevated-helper","--pipe",r"\\.\pipe\faisladisk-mft-000102030405060708090a0b0c0d0eff","--volume","12345678-1234-1234-1234-123456789abc","--nonce","000102030405060708090a0b0c0d0eff","--mode","mft"])
+   record("helper valid argv reaches helper_run","PASS" if rc_v==8 else "FAIL",f"rc={rc_v} expected 8 not-windows (2 = argv stripped/bad)")
   # ---- search ----
   rc,out,err=run(["search",str(t),"iso","--json"]); d=jdoc(out); s=d.get("scan",{})
   # big.iso + big-hard.iso (apparent) + small.iso = 3 matched, 10100 bytes

@@ -161,6 +161,7 @@ extern service ParentShim {
 
     fn pipe_connect_overlapped(
         pipe_handle: u64,
+        helper_pid: u32,
         timeout_ms: u32,
         mut win32_error: u32,
     ) -> i32 = "fd_pipe_connect_overlapped"
@@ -198,6 +199,49 @@ priv fn parent_fail(reason_key: str) -> ParentOutcome {
         chunks: [],
         record_size: 0,
         total_records: 0,
+    }
+}
+
+// --- FAISLADISK_DEBUG=1 diagnostics -------------------------------------------
+// Opt-in stderr stage trace for field debugging (e.g. the N4200
+// generic-fallback report). Stage names are fixed literals from call
+// sites in this file / main.blood; the only values printed are Win32
+// error codes and counts. NEVER print paths, pipe names, volume GUIDs
+// or the nonce — a debug log must be safe to paste into an issue.
+pub fn parent_debug_enabled() -> bool needs { std.sys.Env } {
+    let v = try { std.os.env("FAISLADISK_DEBUG")? } catch {
+        std.NotFound { .. } => ""
+    }
+    v == "1"
+}
+
+pub fn parent_debug_line(stage: str, win32_error: u32) -> str {
+    "faisladisk-debug stage=$stage win32_error=$win32_error\n"
+}
+
+pub fn parent_debug_value_line(stage: str, value: u64) -> str {
+    "faisladisk-debug stage=$stage value=$value\n"
+}
+
+pub fn parent_debug(stage: str, win32_error: u32)
+    needs { std.sys.Env, std.sys.Stdio } {
+    if !parent_debug_enabled() { return }
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(parent_debug_line(stage, win32_error))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn parent_debug_value(stage: str, value: u64)
+    needs { std.sys.Env, std.sys.Stdio } {
+    if !parent_debug_enabled() { return }
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(parent_debug_value_line(stage, value))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
 }
 
@@ -708,7 +752,8 @@ priv fn parent_now_ms() -> u64 needs { ParentKernel32 } {
 
 // Fill 16 nonce bytes from the system RNG. Returns false off-Windows
 // or on RNG failure; caller then walks (never a weak fallback RNG).
-pub fn parent_fill_nonce(mut nonce: Vec<u8>) -> bool needs { ParentKernel32 } {
+pub fn parent_fill_nonce(mut nonce: Vec<u8>) -> bool
+    needs { ParentKernel32, std.sys.Env, std.sys.Stdio } {
     if !std.os.windows() { return false }
     if nonce.len() != 16 { return false }
     let status = ParentKernel32.bcrypt_gen_random(
@@ -717,7 +762,16 @@ pub fn parent_fill_nonce(mut nonce: Vec<u8>) -> bool needs { ParentKernel32 } {
         16u32,
         PARENT_BCRYPT_USE_SYSTEM_PREFERRED_RNG,
     )
-    status == 0 && parent_nonce_plausible(nonce)
+    if status != 0 {
+        // NTSTATUS, printed in the win32_error field (debug only).
+        parent_debug("nonce_rng", status.to_u32())
+        return false
+    }
+    if !parent_nonce_plausible(nonce) {
+        parent_debug("nonce_implausible", 0u32)
+        return false
+    }
+    true
 }
 
 // scan_path -> bare volume GUID. GetVolumePathNameW finds the mount
@@ -726,7 +780,7 @@ pub fn parent_fill_nonce(mut nonce: Vec<u8>) -> bool needs { ParentKernel32 } {
 // scan_path is passed as given; the integrator passes the resolved
 // scan root. Failure (network path, no volume) => .None => walk.
 pub fn parent_volume_guid(scan_path: str) -> Option<str>
-    needs { ParentKernel32 } {
+    needs { ParentKernel32, std.sys.Env, std.sys.Stdio } {
     if !std.os.windows() { return .None }
     if scan_path.len() == 0 { return .None }
     let path_w = parent_utf16_nul(scan_path)
@@ -737,9 +791,15 @@ pub fn parent_volume_guid(scan_path: str) -> Option<str>
         mut mount_buf,
         1024u32,
     )
-    if ok == 0 { return .None }
+    if ok == 0 {
+        parent_debug("volume_path_name", ParentKernel32.get_last_error())
+        return .None
+    }
     let mount_w = parent_utf16_trimmed(mount_buf)
-    if mount_w.len() == 0 { return .None }
+    if mount_w.len() == 0 {
+        parent_debug("volume_path_name_empty", 0u32)
+        return .None
+    }
     mount_w.push(0u16)
     defer parent_keep(mount_w.clone())
     let guid_buf = parent_zeros_u16(64)
@@ -748,18 +808,30 @@ pub fn parent_volume_guid(scan_path: str) -> Option<str>
         mut guid_buf,
         64u32,
     )
-    if ok2 == 0 { return .None }
+    if ok2 == 0 {
+        parent_debug("volume_name_for_mount_point", ParentKernel32.get_last_error())
+        return .None
+    }
     let name = std.utf16.utf16_to_utf8_lossy(parent_utf16_trimmed(guid_buf))
-    parent_volume_guid_from_name(name)
+    let guid = parent_volume_guid_from_name(name)
+    match guid {
+        .Some(_) => parent_debug("volume_guid_ok", 0u32)
+        .None => parent_debug("volume_guid_parse", 0u32)
+    }
+    guid
 }
 
 // Own exe path via GetModuleFileNameW, validated. .None off-Windows,
 // on truncation (return == buffer size), or on a non-drive path.
-pub fn parent_exe_path() -> Option<str> needs { ParentKernel32 } {
+pub fn parent_exe_path() -> Option<str>
+    needs { ParentKernel32, std.sys.Env, std.sys.Stdio } {
     if !std.os.windows() { return .None }
     let buf = parent_zeros_u16(4096)
     let len = ParentKernel32.get_module_file_name_w(.None, mut buf, 4096u32)
-    if len == 0u32 || len >= 4096u32 { return .None }
+    if len == 0u32 || len >= 4096u32 {
+        parent_debug("module_file_name", ParentKernel32.get_last_error())
+        return .None
+    }
     let units: Vec<u16> = []
     let i: u64 = 0
     while i < len.to_u64() {
@@ -767,7 +839,10 @@ pub fn parent_exe_path() -> Option<str> needs { ParentKernel32 } {
         i = i + 1
     }
     let path = std.utf16.utf16_to_utf8_lossy(units)
-    if !parent_valid_exe_path(path.clone()) { return .None }
+    if !parent_valid_exe_path(path.clone()) {
+        parent_debug("exe_path_invalid", 0u32)
+        return .None
+    }
     .Some(path)
 }
 
@@ -840,10 +915,12 @@ priv fn parent_close_pipe(pipe: ParentHandle) needs { ParentKernel32 } {
 // chunks. Caller falls back to the walk scan on ok == false and shows
 // reason_key's locale string.
 pub fn parent_try_fast(scan_path: str) -> ParentOutcome
-    needs { ParentKernel32, ParentShim } {
+    needs { ParentKernel32, ParentShim, std.sys.Env, std.sys.Stdio } {
     if !std.os.windows() {
+        parent_debug("not_windows", 0u32)
         return parent_fail("error.fast_unavailable")
     }
+    parent_debug("try_fast_start", 0u32)
 
     let volume_guid = match parent_volume_guid(scan_path) {
         .Some(g) => g
@@ -855,7 +932,10 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
     }
     let plan = match parent_plan(nonce.clone(), volume_guid) {
         .Some(p) => p
-        .None => return parent_fail("error.fast_unavailable")
+        .None => {
+            parent_debug("plan", 0u32)
+            return parent_fail("error.fast_unavailable")
+        }
     }
     let exe_path = match parent_exe_path() {
         .Some(p) => p
@@ -870,8 +950,10 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
         !parent_handle_is_invalid(pipe.clone()),
     )
     if session.state == PARENT_STATE_FALLBACK {
+        parent_debug("pipe_create", pipe_error)
         return parent_fail(parent_fallback_locale_key(session.reason))
     }
+    parent_debug("pipe_created", 0u32)
 
     let launch_error: u32 = 0
     let helper_pid = parent_launch_helper(
@@ -886,10 +968,12 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
         parent_now_ms(),
     )
     if session.state == PARENT_STATE_FALLBACK {
+        parent_debug("launch", launch_error)
         let key = parent_fallback_locale_key(session.reason)
         parent_close_pipe(pipe)
         return parent_fail(key)
     }
+    parent_debug("launched", 0u32)
 
     // Bounded overlapped connect: only the remaining watchdog budget.
     let connect_budget = parent_remaining_ms(
@@ -903,11 +987,13 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
     } else {
         ParentShim.pipe_connect_overlapped(
             pipe.raw,
+            helper_pid,
             connect_budget,
             mut connect_error,
         )
     }
     if connect_result == 0 {
+        parent_debug("connect_timeout", connect_error)
         // Shim waited the full budget, cancelled and drained.
         parent_session_fallback(mut session, PARENT_REASON_CONNECT_TIMEOUT)
         let key = parent_fallback_locale_key(session.reason)
@@ -929,10 +1015,13 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
         parent_now_ms(),
     )
     if session.state == PARENT_STATE_FALLBACK {
+        parent_debug("connect_or_pid", connect_error)
+        parent_debug_value("session_reason", session.reason.to_u64())
         let key = parent_fallback_locale_key(session.reason)
         parent_close_pipe(pipe)
         return parent_fail(key)
     }
+    parent_debug("connected", 0u32)
 
     // Read loop: bounded overlapped reads -> FrameStream -> session.
     let stream = wire_frame_stream_new()
@@ -948,6 +1037,7 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
             parent_now_ms(),
         )
         if budget == 0u32 {
+            parent_debug("frame_budget_exhausted", 0u32)
             parent_session_fallback(mut session, PARENT_REASON_FRAME_TIMEOUT)
             break
         }
@@ -962,10 +1052,12 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
             mut read_error,
         )
         if read_result == 0 {
+            parent_debug("frame_timeout", read_error)
             parent_session_fallback(mut session, PARENT_REASON_FRAME_TIMEOUT)
             break
         }
         if read_result < 0 || bytes_read == 0u32 {
+            parent_debug("read_eof", read_error)
             // Broken pipe / EOF / read failure before END.
             parent_session_read_eof(mut session)
             break
@@ -982,6 +1074,7 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
             let frame = frames[fi].clone()
             let now = parent_now_ms()
             if frame.frame_type == WIRE_FRAME_HELLO {
+                parent_debug("frame_hello", 0u32)
                 if session.state != PARENT_STATE_AUTHENTICATING {
                     parent_session_protocol_error(mut session)
                 } else {
@@ -996,6 +1089,7 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
                     }
                 }
             } else if frame.frame_type == WIRE_FRAME_VOLUME_INFO {
+                parent_debug("frame_volume_info", 0u32)
                 if session.state != PARENT_STATE_STREAMING
                     || record_size != 0 {
                     parent_session_protocol_error(mut session)
@@ -1031,6 +1125,7 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
                     }
                 }
             } else if frame.frame_type == WIRE_FRAME_END {
+                parent_debug_value("frame_end_records", session.records_received)
                 if session.state != PARENT_STATE_STREAMING
                     || frame.payload.len() != 20 {
                     parent_session_protocol_error(mut session)
@@ -1050,9 +1145,15 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
                     }
                 }
             } else if frame.frame_type == WIRE_FRAME_ERROR {
+                parent_debug("frame_error", 0u32)
                 if frame.payload.len() != 8 {
                     parent_session_protocol_error(mut session)
                 } else {
+                    parent_debug_value(
+                        "helper_error_stage",
+                        wire_rd_u32_le(frame.payload, 0).to_u64(),
+                    )
+                    parent_debug("helper_error", wire_rd_u32_le(frame.payload, 4))
                     parent_session_helper_error(
                         mut session,
                         wire_rd_u32_le(frame.payload, 0),
@@ -1069,6 +1170,7 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
             fi = fi + 1
         }
         if stream.failed {
+            parent_debug("wire_stream_failed", 0u32)
             // Latched wire violation; no-op if a frame already
             // labelled the fallback (first reason wins).
             parent_session_protocol_error(mut session)
@@ -1076,7 +1178,10 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
     }
 
     parent_close_pipe(pipe)
+    parent_debug_value("session_reason_final", session.reason.to_u64())
+    parent_debug_value("records_received", session.records_received)
     if session.state == PARENT_STATE_DONE {
+        parent_debug("done", 0u32)
         return ParentOutcome {
             ok: true,
             reason_key: "",
@@ -1412,4 +1517,11 @@ test "parent failure outcome shape" {
     assert outcome.chunks.len() == 0
     assert outcome.record_size == 0
     assert outcome.total_records == 0
+}
+
+test "parent debug lines carry stage and code only" {
+    assert parent_debug_line("launch", 1223u32)
+        == "faisladisk-debug stage=launch win32_error=1223\n"
+    assert parent_debug_value_line("records_received", 42)
+        == "faisladisk-debug stage=records_received value=42\n"
 }

@@ -475,6 +475,97 @@ pub fn mft_parse_chunk(buf: Vec<u8>, record_size: u64, first_record: u64) -> Vec
     out
 }
 
+
+// Merge extension records into their base record (attr-list files).
+// A non-resident attribute header carries the TOTAL allocated/real
+// size in every extent, so a VCN>0 extension extent must NOT be added
+// again; only a VCN=0 stream that exists solely in an extension
+// (whole attribute pushed out of the base) contributes allocated /
+// logical. Names and reparse tag merge if the base lacks them.
+// Returns the number of extension records whose base was not found —
+// the caller falls back to walk only then, instead of on any
+// attr_list presence (real volumes almost always have some, so the
+// old any-attr-list gate made Fast unreachable in practice).
+pub fn mft_merge_extensions(mut records: Vec<MftRecord>) -> u64 {
+    let index = std.Map.new<u64, u64>()
+    let i: u64 = 0
+    while i < records.len() {
+        let rec = records[i]
+        if rec.ok && !rec.is_extension {
+            match index.get_cloned(rec.record_number) {
+                .Some(_) => {}
+                .None => { index.insert(rec.record_number, i) }
+            }
+        }
+        i = i + 1
+    }
+    let unresolved: u64 = 0
+    i = 0
+    while i < records.len() {
+        let ext = records[i]
+        if ext.ok && ext.is_extension {
+            match index.get_cloned(ext.base_record) {
+                .None => { unresolved = unresolved + 1 }
+                .Some(base_idx) => {
+                    let base = records[base_idx].clone()
+                    let si: u64 = 0
+                    while si < ext.streams.len() {
+                        let st = ext.streams[si]
+                        if !st.resident && st.lowest_vcn == 0
+                            && (st.attr_type == MFT_AT_DATA
+                                || st.attr_type == MFT_AT_INDEX_ALLOC) {
+                            let dup = false
+                            let q: u64 = 0
+                            while q < base.streams.len() {
+                                let o = base.streams[q]
+                                if o.attr_type == st.attr_type
+                                    && o.lowest_vcn == 0 && !o.resident
+                                    && mft_names_equal(o.name_utf16, st.name_utf16) {
+                                    dup = true
+                                }
+                                q = q + 1
+                            }
+                            if !dup {
+                                base.total_allocated =
+                                    base.total_allocated + st.allocated
+                                base.streams.push(st.clone())
+                                if st.attr_type == MFT_AT_DATA
+                                    && st.name_utf16.len() == 0
+                                    && base.total_logical == 0 {
+                                    base.total_logical = st.real
+                                }
+                            }
+                        }
+                        si = si + 1
+                    }
+                    let ni: u64 = 0
+                    while ni < ext.names.len() {
+                        let nm = ext.names[ni]
+                        let dup = false
+                        let q: u64 = 0
+                        while q < base.names.len() {
+                            let o = base.names[q]
+                            if o.parent_record == nm.parent_record
+                                && mft_names_equal(o.name_utf16, nm.name_utf16) {
+                                dup = true
+                            }
+                            q = q + 1
+                        }
+                        if !dup { base.names.push(nm.clone()) }
+                        ni = ni + 1
+                    }
+                    if base.reparse_tag == 0u32 && ext.reparse_tag != 0u32 {
+                        base.reparse_tag = ext.reparse_tag
+                    }
+                    records[base_idx] = base
+                }
+            }
+        }
+        i = i + 1
+    }
+    unresolved
+}
+
 // $FILE_NAME file_attributes (TreeRecord.attrs in the spike), surfaced
 // by the parser as MftName.dos_flags; OR across names (hardlinks share
 // attributes, DOS/Win32 names of one record agree in practice).
@@ -1601,4 +1692,42 @@ test "chunk to build end to end" {
     assert s.unique_bytes == 123
     assert s.largest[0].path == "C:\\a.txt"
     assert s.largest[0].allocated == 4096
+}
+
+test "extension merge adds only missing VCN0 stream, unresolved counted" {
+    let base = MftRecord {
+        record_number: 100, has_attr_list: true,
+        total_allocated: 8192, total_logical: 5000,
+        streams: [MftStream {
+            attr_type: MFT_AT_DATA, name_utf16: [], resident: false,
+            allocated: 8192, real: 5000, lowest_vcn: 0,
+            flags: 0u32, run_count: 1, sparse_runs: 0,
+        }],
+    }
+    // Extension extent VCN>0 of same $DATA: header allocated is the
+    // attribute total — must not double-count.
+    let ext1 = MftRecord {
+        record_number: 101, is_extension: true, base_record: 100,
+        streams: [MftStream {
+            attr_type: MFT_AT_DATA, name_utf16: [], resident: false,
+            allocated: 8192, real: 5000, lowest_vcn: 2,
+            flags: 0u32, run_count: 1, sparse_runs: 0,
+        }],
+    }
+    // Whole named stream pushed to extension (VCN0 only there): adds.
+    let ext2 = MftRecord {
+        record_number: 102, is_extension: true, base_record: 100,
+        streams: [MftStream {
+            attr_type: MFT_AT_DATA, name_utf16: [65u16], resident: false,
+            allocated: 4096, real: 3000, lowest_vcn: 0,
+            flags: 0u32, run_count: 1, sparse_runs: 0,
+        }],
+    }
+    let orphan = MftRecord {
+        record_number: 103, is_extension: true, base_record: 999,
+    }
+    let records: Vec<MftRecord> = [base, ext1, ext2, orphan]
+    assert mft_merge_extensions(mut records) == 1
+    assert records[0].total_allocated == 12288
+    assert records[0].total_logical == 5000
 }
