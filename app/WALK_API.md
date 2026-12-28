@@ -1,7 +1,13 @@
-# Walker module API — `app/walk.blood` (Sprint 2, Lane 1)
+# Walker module API — `app/walk.blood` (Sprint 3, Lane 1: parallel walk)
 
-For Lane 4 integration into `app/main.blood`. Read-only folder-walk engine,
-adapted from `spikes/walk/main.blood` (parity-exact vs synthetic manifest).
+For integration into `app/main.blood`. Read-only folder-walk engine.
+Sprint 3: internals replaced with the 4-worker frontier + `par_map` design
+from `spikes/parallel` (main thread expands frontier dirs, round-robin into
+exactly 4 buckets, one worker per bucket, partials merge on main thread,
+exact cross-worker hardlink dedup). Same `WalkSummary` API and results as
+the Sprint 2 serial walker — parity-exact vs synthetic manifests (small +
+default) and identical counts vs the serial binary on a 44k-file tree.
+Tiny trees (frontier < 2 dirs) scan serially, no pool overhead.
 Sizes are **logical bytes** (`Stat.len`); allocated-on-disk is not known here
 (Win32 FFI / MFT later — never fabricate it, FR-02).
 
@@ -49,7 +55,7 @@ pub struct WalkSummary {
     pub top_folders: Vec<WalkDirTotal> // sorted desc by size, root excluded
 }
 
-pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock }
+pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
 ```
 
 ## Semantics Lane 4 must rely on
@@ -69,15 +75,21 @@ pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.s
 - `largest` ties: bounded-retention order, not stable — sort/display as-is.
 - `top_folders[].size` is apparent subtree bytes (aliases included),
   matching the spike's parity numbers.
-- Caller must provide Fs + Clock access (Timer), e.g. inside the existing
-  `provide { std.sys.Host }` block in `main()` (verified: that covers both).
+- **Caller must provide the task pool (Sprint 3 change):** `main()`'s
+  provide block must become
+  `provide { std.sys.Host, std.tasks.PoolTasks }` — Blood refuses
+  `provide { PoolTasks }` inside a non-entry function, so `walk_scan`
+  declares `needs { std.tasks.Tasks }` and the pool is wired at `main`.
   A helper fn calling `walk_scan` must declare
-  `needs { std.sys.Fs, std.sys.Clock }`. `walk_scan` itself does
-  no stdio, no writes, no network.
-- Known limits (unchanged from spike): single-threaded recursion,
-  `Fs.list` not `list_lossless` (non-UTF8 names), `/` path joining
-  (Windows separator is FFI-walk work), one retained entry per directory
-  before top-N truncation.
+  `needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }`.
+  `walk_scan` itself does no stdio, no writes, no network.
+- `top_folders` includes frontier-expanded dirs with reconstructed
+  subtree totals, matching the serial walker exactly (the spike omitted
+  expanded dirs; the merge fixed that).
+- Known limits: `Fs.list` not `list_lossless` (non-UTF8 names), `/` path
+  joining (Windows separator is FFI-walk work), one retained entry per
+  directory before top-N truncation, frontier expansion is main-thread
+  (chain-shaped trees expand serially until branching appears).
 
 ## Integration sketch for Lane 4
 
@@ -87,3 +99,13 @@ if !s.ok { /* exit 2, cannot access path */ }
 // render s.files, s.unique_bytes, s.largest[i].path/.size, ...
 // exit code: if s.skipped > 0 { 1 } else { 0 }
 ```
+
+## Sprint 3 integration update
+- `walk_scan_prog(root, top_n, mut prog)` added: chunked par_map rounds
+  (16 frontier dirs/round), `progress_tick` between rounds. `walk_scan`
+  wraps it with a disabled Progress. Both need `std.sys.Stdio` added.
+- Speed opts ported: kind-first (stat files only, race-guarded),
+  hardlink dedup bookkeeping only when `nlink > 1`. Parity exact vs
+  manifest (Sprint 3 QA 26 PASS / 0 FAIL).
+- Limitation: one huge frontier dir can delay a progress update past
+  the 500 ms interval; no shared counter across workers in Blood 0.0.25.

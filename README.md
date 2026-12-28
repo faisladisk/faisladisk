@@ -8,9 +8,13 @@ written in [Blood](https://blood-lang.org/) (Anomaly's early pre-alpha systems
 language) and engineered to be **fast on low-spec PCs**, with honest, published
 benchmarks.
 
-> **Status: pre-alpha, Sprint 0 (walking skeleton / feasibility spikes).**
-> No release yet, no download yet. The CLI scanner (Phase 1) is the first
-> shippable increment. Anything in this repo may change without notice —
+> **Status: pre-alpha, Sprint 3 (speed + progress).** The Windows exe is
+> proven: GitHub Actions builds it (`windows-2022`, Blood 0.0.25 pinned,
+> `BLOOD_CPU=x86-64`) and it runs on a Pentium N4200 with no AVX2 crash.
+> First real scan on that PC: `D:\Downloads`, 37,907 items, 9.8 GiB,
+> 38.2 s single-threaded walk, verdicts in Roman Urdu. No public download
+> yet — CI artifacts only, and no speed claims until the parity gate
+> vs WizTree/WinDirStat passes. Anything may change without notice —
 > Blood itself has no backward compatibility before 1.0, and neither do we yet.
 
 ## Why another disk analyser?
@@ -45,7 +49,7 @@ The category is saturated, so FaislaDisk differentiates on, in order:
   No permanent delete in the first cleanup release. No registry cleaning,
   no "PC booster" claims — ever.
 
-## Planned CLI (Phase 1 MVP, read-only)
+## CLI (Phase 1 MVP, read-only)
 
 ```text
 faisladisk scan C:\ [--depth 2] [--top 30] [--min-size 100MB]
@@ -65,8 +69,8 @@ stdout stays pipe-clean; `NO_COLOR` respected.
 
 | Phase | Scope | Gate |
 |---|---|---|
-| **0 — Spikes** (current) | Pinned Blood toolchain, Windows CI build (`BLOOD_CPU=x86-64`, no AVX2), Win32 FFI + raw MFT read proofs, walking skeleton | Blood feasible or pivot decision |
-| 1 — CLI walk scanner | Parallel folder walk, allocated vs logical, hardlink dedup, reparse skip, top/largest/types, CSV/JSON. Read-only | Totals within 0.1% of WinDirStat/WizTree non-admin |
+| 0 — Spikes ✅ | Pinned Blood toolchain, Windows CI build (`BLOOD_CPU=x86-64`, no AVX2), walking skeleton — all proven; first N4200 scan done | Blood feasible or pivot decision |
+| **1 — CLI walk scanner** (current, Sprint 3) | Parallel folder walk + progress, allocated vs logical, hardlink dedup, reparse skip, top/largest/types, CSV/JSON. Read-only | Totals within 0.1% of WinDirStat/WizTree non-admin |
 | 2 — MFT engine | Admin `$MFT` fast scan + automatic fallback, benchmark harness | Parity within 0.1%; within 2× WizTree on N4200, published incl. losses |
 | 3 — USN cache | Incremental rescan via USN Journal, instant reopen | Stale cache detected/rebuilt, never silently wrong |
 | 4 — GUI | Tree + treemap + inspector, verdicts, EN/Roman Urdu, dark/light | GUI = CLI results; usable at 1366×768 on Intel HD |
@@ -79,12 +83,13 @@ See [`docs/SDLC.md`](docs/SDLC.md), [`docs/REQUIREMENTS.md`](docs/REQUIREMENTS.m
 
 ## Build
 
-> **Placeholder — Sprint 0 in progress.** The pinned Blood toolchain and the
-> GitHub Actions Windows build recipe land in this sprint; exact commands
-> will be documented here once the walking skeleton builds green in CI.
-> Releases will be portable ZIP + `SHA256SUMS.txt` first (unsigned alpha),
-> winget (`Zefi.FaislaDisk`) later. Do not build releases on the target
-> low-spec PC; CI is the release pipeline.
+Blood **0.0.25** is pinned (archive SHA-256 in `toolchain/PINNED.md`);
+do not chase latest. Windows builds happen only in GitHub Actions
+(`windows-2022`, `BLOOD_CPU=x86-64` — no AVX2, runs on Pentium N4200)
+and are published as CI artifacts with `SHA256SUMS.txt`; verify the hash
+before running. Portable ZIP releases (unsigned alpha first) and winget
+(`Zefi.FaislaDisk`) come after the parity gate. Never build releases on
+the target low-spec PC; CI is the release pipeline.
 
 ## Licence & name
 

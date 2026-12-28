@@ -1,0 +1,26 @@
+// FaislaDisk MFT elevated-helper spike package — DRAFT, UNCOMPILED-ON-WINDOWS.
+// Sprint 3 Lane 5. Design: docs/MFT_HELPER.md. Same-binary `--elevated-helper`
+// mode (ADR-005): open volume GENERIC_READ, FSCTL_GET_NTFS_VOLUME_DATA,
+// bootstrap $MFT record 0, decode its $DATA runlist, stream raw $MFT chunks
+// to the unelevated parent over a named pipe, exit. No write/delete symbol
+// is declared anywhere in this package — audit that claim in this list.
+Package {
+    name: "mft-helper"
+    version: "0.1.0"
+    entry: "mfthelper.main"
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW",
+            "CloseHandle",
+            "GetLastError",
+            "GetCurrentProcessId",
+            "DeviceIoControl",
+            "SetFilePointerEx",
+            "ReadFile",
+            "WriteFile",
+        ]
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

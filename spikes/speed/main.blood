@@ -1,0 +1,332 @@
+namespace speed
+
+// Sprint 3 lane 3 spike: walk speed profiling / optimisation prototype.
+// Two modes, identical accounting semantics (totals must match app/):
+//   baseline = copy of app/walk.blood logic (stat every entry, formatted
+//              file-id string + Set insert for EVERY file, path.clone()
+//              per file, linear min-scan of top-10 per file)
+//   opt      = kind-first (DirEntry.kind from Fs.list; stat files only),
+//              hardlink dedup only when nlink > 1, no per-file clone,
+//              cached top-N threshold (no per-file min scan),
+//              trailing-slash invariant (no ends_with per entry)
+// Read-only. Symlinks are leaves. Logical bytes only.
+
+pub struct Entry {
+    path: str
+    size: u64
+}
+
+pub struct DirTotal {
+    path: str
+    size: u64
+    files: u64
+}
+
+pub struct State {
+    files: u64 = 0
+    dirs: u64 = 0
+    symlinks: u64 = 0
+    others: u64 = 0
+    skipped: u64 = 0
+    zero_byte: u64 = 0
+    hardlink_aliases: u64 = 0
+    apparent_bytes: u64 = 0
+    unique_bytes: u64 = 0
+    seen_ids: std.Set<str> = std.Set.new<str>()
+    largest: std.Vec<Entry> = []
+    dir_totals: std.Vec<DirTotal> = []
+    min_i: u64 = 0
+    min_size: u64 = 0
+}
+
+// ---------- baseline (app/walk.blood logic) ----------
+
+fn base_consider(mut w: State, move path: str, size: u64) {
+    if w.largest.len() < 10 {
+        w.largest.push(Entry { path, size })
+        return
+    }
+    let min_i: u64 = 0
+    let i: u64 = 1
+    while i < w.largest.len() {
+        if w.largest[i].size < w.largest[min_i].size {
+            min_i = i
+        }
+        i = i + 1
+    }
+    if size > w.largest[min_i].size {
+        w.largest[min_i] = Entry { path, size }
+    }
+}
+
+fn base_account(mut w: State, path: str, st: std.sys.Stat) {
+    w.files = w.files + 1
+    if st.len == 0 {
+        w.zero_byte = w.zero_byte + 1
+    }
+    w.apparent_bytes = w.apparent_bytes + st.len
+    let counted = match st.file_id() {
+        .Some(id) => w.seen_ids.insert("${id.dev}:${id.low}:${id.high}"),
+        .None => true,
+    }
+    if counted {
+        w.unique_bytes = w.unique_bytes + st.len
+    } else {
+        w.hardlink_aliases = w.hardlink_aliases + 1
+    }
+    base_consider(mut w, move path.clone(), st.len)
+}
+
+fn base_join(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+fn base_scan_dir(mut w: State, move dir: str, is_root: bool) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            w.skipped = w.skipped + 1
+            return (0, 0)
+        }
+    }
+    let bytes: u64 = 0
+    let files: u64 = 0
+    for e in entries {
+        let path = base_join(dir, e.name)
+        let st = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { .. } => {
+                w.skipped = w.skipped + 1
+                continue
+            }
+        }
+        match st.kind {
+            .File => {
+                base_account(mut w, path, st)
+                bytes = bytes + st.len
+                files = files + 1
+            }
+            .Dir => {
+                w.dirs = w.dirs + 1
+                let (cb, cf) = base_scan_dir(mut w, move path, false)
+                bytes = bytes + cb
+                files = files + cf
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+    }
+    if !is_root {
+        w.dir_totals.push(DirTotal { path: dir, size: bytes, files })
+    }
+    (bytes, files)
+}
+
+// ---------- opt ----------
+
+fn opt_recompute_min(mut w: State) {
+    let min_i: u64 = 0
+    let i: u64 = 1
+    while i < w.largest.len() {
+        if w.largest[i].size < w.largest[min_i].size {
+            min_i = i
+        }
+        i = i + 1
+    }
+    w.min_i = min_i
+    if w.largest.len() > 0 {
+        w.min_size = w.largest[min_i].size
+    }
+}
+
+fn opt_consider(mut w: State, move path: str, size: u64) {
+    if w.largest.len() < 10 {
+        w.largest.push(Entry { path, size })
+        if w.largest.len() == 10 {
+            opt_recompute_min(mut w)
+        }
+        return
+    }
+    if size > w.min_size {
+        w.largest[w.min_i] = Entry { path, size }
+        opt_recompute_min(mut w)
+    }
+}
+
+fn opt_account(mut w: State, move path: str, st: std.sys.Stat) {
+    w.files = w.files + 1
+    if st.len == 0 {
+        w.zero_byte = w.zero_byte + 1
+    }
+    w.apparent_bytes = w.apparent_bytes + st.len
+    // Single-link files are unique by definition: no key alloc, no Set op.
+    let counted = if st.nlink > 1 {
+        match st.file_id() {
+            .Some(id) => w.seen_ids.insert("${id.dev}:${id.low}:${id.high}"),
+            .None => true,
+        }
+    } else {
+        true
+    }
+    if counted {
+        w.unique_bytes = w.unique_bytes + st.len
+    } else {
+        w.hardlink_aliases = w.hardlink_aliases + 1
+    }
+    opt_consider(mut w, move path, st.len)
+}
+
+// dir_slash invariant: always ends with "/".
+fn opt_scan_dir(mut w: State, move dir_slash: str, is_root: bool) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir_slash)? } catch {
+        std.sys.IoError { .. } => {
+            w.skipped = w.skipped + 1
+            return (0, 0)
+        }
+    }
+    let bytes: u64 = 0
+    let files: u64 = 0
+    for e in entries {
+        // Kind comes from the directory listing (d_type); only files
+        // need a stat (for len / nlink / file_id).
+        match e.kind {
+            .File => {
+                let path = "$dir_slash${e.name}"
+                let st = try { std.sys.Fs.stat(path)? } catch {
+                    std.sys.IoError { .. } => {
+                        w.skipped = w.skipped + 1
+                        continue
+                    }
+                }
+                // Race guard: kind may have changed since listing.
+                match st.kind {
+                    .File => {
+                        opt_account(mut w, move path, st)
+                        bytes = bytes + st.len
+                        files = files + 1
+                    }
+                    .Dir => {
+                        w.dirs = w.dirs + 1
+                        let (cb, cf) = opt_scan_dir(mut w, move "$path/", false)
+                        bytes = bytes + cb
+                        files = files + cf
+                    }
+                    .Symlink => {
+                        w.symlinks = w.symlinks + 1
+                    }
+                    .Other => {
+                        w.others = w.others + 1
+                    }
+                }
+            }
+            .Dir => {
+                w.dirs = w.dirs + 1
+                let (cb, cf) = opt_scan_dir(mut w, move "$dir_slash${e.name}/", false)
+                bytes = bytes + cb
+                files = files + cf
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+    }
+    if !is_root {
+        w.dir_totals.push(DirTotal { path: dir_slash.clone(), size: bytes, files })
+    }
+    (bytes, files)
+}
+
+fn report(move w: State, mode: str, elapsed: u64) -> str {
+    let folders = w.dir_totals
+    folders.sort_by { (a: DirTotal, b: DirTotal) -> std.Ordering => b.size.cmp(a.size) }
+    let out = "mode=$mode\nfiles=${w.files}\nunique_files=${w.files - w.hardlink_aliases}\ndirs=${w.dirs}\nsymlinks=${w.symlinks}\nothers=${w.others}\nskipped=${w.skipped}\nzero_byte=${w.zero_byte}\nhardlink_aliases=${w.hardlink_aliases}\napparent=${w.apparent_bytes}\nunique=${w.unique_bytes}\nelapsed_ms=$elapsed\n"
+    out.push("top_folder_size=")
+    if folders.len() > 0 {
+        out.push("${folders[0].size}")
+    } else {
+        out.push("0")
+    }
+    out.push("\n")
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: speed <baseline|opt> <path>")
+            return 2
+        }
+        let mode = args[0]
+        let root = args[1]
+        let timer = std.time.Timer.start()
+        let w = State {}
+        let st = try { std.sys.Fs.stat(root)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot access $root")
+                return 2
+            }
+        }
+        match st.kind {
+            .Dir => {
+                if mode == "opt" {
+                    let root_slash = if root.ends_with("/") { root.clone() } else { "$root/" }
+                    let _ = opt_scan_dir(mut w, move root_slash, true)
+                } else {
+                    let _ = base_scan_dir(mut w, move root.clone(), true)
+                }
+            }
+            .File => {
+                if mode == "opt" {
+                    opt_account(mut w, move root.clone(), st)
+                } else {
+                    base_account(mut w, root.clone(), st)
+                }
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+        let elapsed = timer.elapsed_ms()
+        let skipped = w.skipped
+        std.sys.Stdio.write_out(report(move w, mode, elapsed))?
+        if skipped > 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+test "opt consider keeps biggest with cached threshold" {
+    let w = State {}
+    let i: u64 = 0
+    while i < 20 {
+        opt_consider(mut w, "f$i", i * 10)
+        i = i + 1
+    }
+    assert w.largest.len() == 10
+    assert w.min_size == 100
+}
+
+test "base consider keeps biggest" {
+    let w = State {}
+    let i: u64 = 0
+    while i < 20 {
+        base_consider(mut w, "f$i", i * 10)
+        i = i + 1
+    }
+    assert w.largest.len() == 10
+}

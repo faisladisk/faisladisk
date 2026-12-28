@@ -1,0 +1,5 @@
+Package {
+    name: "doctor"
+    version: "0.1.0"
+    entry: "doctor.main"
+}

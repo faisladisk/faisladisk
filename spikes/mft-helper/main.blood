@@ -1,0 +1,495 @@
+namespace mfthelper
+
+// FaislaDisk — elevated MFT helper draft (Sprint 3 Lane 5).
+//
+// STATUS: UNCOMPILED-ON-WINDOWS. `blood check` on Linux only; the pure
+// functions (frame encoding, runlist decode, extent validation, chunk
+// planning) carry tests, the Win32 sequence is a typed skeleton whose
+// runtime behaviour must be proven on the windows-2022 CI runner and then
+// on Zefi's N4200 with a real admin dump (docs/MFT_HELPER.md §8).
+//
+// Shape (ADR-005): same binary re-invoked as `--elevated-helper` after UAC
+// consent. The helper does exactly: connect to the parent's named pipe,
+// open the volume GENERIC_READ, FSCTL_GET_NTFS_VOLUME_DATA, bootstrap
+// $MFT record 0, decode its $DATA runlist itself, stream raw $MFT chunks,
+// exit. It accepts NO commands from the parent after connecting — an
+// unelevated parent must never be able to steer an elevated reader
+// (docs/MFT_HELPER.md §3). No write/delete/lock/dismount symbol exists in
+// this package; see package.blood symbol list.
+
+// ---------------------------------------------------------------------------
+// Protocol constants (docs/MFT_HELPER.md §4). Frame = 16-byte header + payload:
+//   u32 magic "FDM1" | u8 type | u8 flags | u16 reserved | u32 seq | u32 len
+// All little-endian. len is payload bytes, hard-capped by MAX_FRAME_PAYLOAD.
+// ---------------------------------------------------------------------------
+
+pub const PROTO_VERSION: u32 = 1u32
+pub const FRAME_MAGIC: u32 = 0x4644_4D31u32 // "FDM1"
+pub const FRAME_HEADER_BYTES: u64 = 16u64
+pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216u64 // 16 MiB hard cap
+pub const CHUNK_BYTES: u64 = 4_194_304u64 // 4 MiB stream chunk (record-aligned)
+
+pub const FRAME_HELLO: u8 = 1u8 // payload: u32 proto, u32 pid, 16B nonce echo
+pub const FRAME_VOLUME_INFO: u8 = 2u8 // payload: serialized NtfsVolumeData fields
+pub const FRAME_MFT_CHUNK: u8 = 3u8 // payload: u64 first_record, then raw records
+pub const FRAME_END: u8 = 4u8 // payload: u64 total_records, u64 total_bytes, u32 sparse_runs
+pub const FRAME_ERROR: u8 = 5u8 // payload: u32 stage, u32 win32_error
+
+// Error stages (FRAME_ERROR.stage). Parent maps these to a localised
+// fallback notice; the scan then proceeds by folder walk.
+pub const STAGE_PIPE_CONNECT: u32 = 1u32
+pub const STAGE_VOLUME_OPEN: u32 = 2u32
+pub const STAGE_VOLUME_DATA: u32 = 3u32
+pub const STAGE_BOOTSTRAP_READ: u32 = 4u32
+pub const STAGE_RUNLIST: u32 = 5u32
+pub const STAGE_STREAM_READ: u32 = 6u32
+pub const STAGE_PIPE_WRITE: u32 = 7u32
+
+// Win32 constants (re-verify against SDK headers in CI, as in src/ffi).
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const GENERIC_WRITE: u32 = 0x4000_0000u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000u32
+pub const INVALID_HANDLE_RAW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const FILE_BEGIN: u32 = 0u32
+pub const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_BROKEN_PIPE: u32 = 109u32
+
+@repr(transparent)
+pub struct WinHandle {
+    priv raw: u64
+}
+
+pub fn handle_is_invalid(h: WinHandle) -> bool {
+    h.raw == INVALID_HANDLE_RAW
+}
+
+// NTFS_VOLUME_DATA_BUFFER — 96 bytes, naturally aligned (mirrors src/ffi).
+@repr(C) @derive(Copy)
+pub struct NtfsVolumeData {
+    volume_serial: i64
+    number_sectors: i64
+    total_clusters: i64
+    free_clusters: i64
+    total_reserved: i64
+    bytes_per_sector: u32
+    bytes_per_cluster: u32
+    bytes_per_file_record_segment: u32
+    clusters_per_file_record_segment: u32
+    mft_valid_data_length: i64
+    mft_start_lcn: i64
+    mft2_start_lcn: i64
+    mft_zone_start: i64
+    mft_zone_end: i64
+}
+
+// NOT shareable: the helper is single-threaded by design (one reader, one
+// writer, same thread — pipe backpressure is the flow control). Declaring
+// it non-shareable makes accidental PoolTasks use a compile error.
+extern service Kernel32 {
+    fn create_file_w(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security_attrs: Option<std.ffi.Ptr<u8>>,
+        disposition: u32,
+        flags: u32,
+        template_file: Option<WinHandle>,
+    ) -> WinHandle = "CreateFileW"
+
+    fn close_handle(h: WinHandle) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_current_process_id() -> u32 = "GetCurrentProcessId"
+
+    fn device_io_control_ntfs_volume(
+        h: WinHandle,
+        code: u32,
+        in_buf: Option<std.ffi.Ptr<u8>>,
+        in_size: u32,
+        mut out: NtfsVolumeData,
+        out_size: u32,
+        mut bytes_returned: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "DeviceIoControl"
+
+    fn set_file_pointer_ex(h: WinHandle, distance: i64, mut new_pos: i64, method: u32) -> i32 = "SetFilePointerEx"
+
+    fn read_file(
+        h: WinHandle,
+        @ptr mut buf: [u8],
+        bytes_to_read: u32,
+        mut bytes_read: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "ReadFile"
+
+    // Pipe writes: helper is the pipe CLIENT (parent created the pipe and
+    // its ACL before elevation — docs/MFT_HELPER.md §3). WriteFile may
+    // write fewer bytes than requested; callers loop (write_all below).
+    fn write_file(
+        h: WinHandle,
+        @ptr buf: [u8],
+        bytes_to_write: u32,
+        mut bytes_written: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "WriteFile"
+}
+
+// ---------------------------------------------------------------------------
+// Pure logic — tested on Linux, no FFI. This is the part that must be right
+// before Windows ever runs it: framing, runlist decode (port of
+// src/mft/mft_parser.py decode_runlist), extent validation, chunk plan.
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq)
+pub struct Run {
+    lcn: i64 // -1 = sparse hole
+    length_clusters: u64
+}
+
+@derive(std.Eq)
+pub struct Extent {
+    byte_offset: u64 // absolute offset on the volume
+    byte_length: u64
+    sparse: bool
+}
+
+// Append `v` as little-endian bytes. Frame/volume-info serialization is
+// explicit byte packing, never struct memcpy — wire format must not depend
+// on Blood @repr(C) padding choices.
+pub fn push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xFFu32).to_u8())
+    buf.push(((v >> 8u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 16u32) & 0xFFu32).to_u8())
+    buf.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+pub fn push_u64_le(mut buf: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        buf.push(((v >> (i * 8)) & 0xFFu64).to_u8())
+        i = i + 1
+    }
+}
+
+pub fn frame_header(frame_type: u8, seq: u32, payload_len: u32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u32_le(mut buf, FRAME_MAGIC)
+    buf.push(frame_type)
+    buf.push(0u8) // flags, must be 0 in v1
+    buf.push(0u8) // reserved u16
+    buf.push(0u8)
+    push_u32_le(mut buf, seq)
+    push_u32_le(mut buf, payload_len)
+    buf
+}
+
+// Decode an NTFS runlist. Returns .None on any malformation (missing
+// terminator, bad field sizes, truncation, zero-length run, negative
+// absolute LCN) — caller turns that into FRAME_ERROR/STAGE_RUNLIST and the
+// parent falls back to walk. Never panics on hostile bytes.
+pub fn decode_runlist(data: [u8]) -> Option<Vec<Run>> {
+    let runs: Vec<Run> = []
+    let pos: u64 = 0
+    let current_lcn: i64 = 0
+    while true {
+        if pos >= data.len() {
+            return .None
+        }
+        let header = data[pos]
+        pos = pos + 1
+        if header == 0u8 {
+            return .Some(runs)
+        }
+        let len_size = (header & 0x0Fu8).to_u64()
+        let off_size = ((header >> 4u8) & 0x0Fu8).to_u64()
+        if len_size == 0 || len_size > 8 || off_size > 8 {
+            return .None
+        }
+        if pos + len_size + off_size > data.len() {
+            return .None
+        }
+        let length: u64 = 0
+        let i: u64 = 0
+        while i < len_size {
+            length = length | (data[pos + i].to_u64() << (i * 8))
+            i = i + 1
+        }
+        pos = pos + len_size
+        if length == 0 {
+            return .None
+        }
+        if off_size == 0 {
+            runs.push(Run { lcn: -1, length_clusters: length })
+        } else {
+            let delta: i64 = 0
+            let j: u64 = 0
+            while j < off_size {
+                delta = delta | (data[pos + j].to_i64() << (j * 8).to_i64())
+                j = j + 1
+            }
+            // Sign-extend from off_size bytes.
+            let shift = (64 - off_size * 8).to_i64()
+            delta = (delta << shift) >> shift
+            pos = pos + off_size
+            current_lcn = current_lcn + delta
+            if current_lcn < 0 {
+                return .None
+            }
+            runs.push(Run { lcn: current_lcn, length_clusters: length })
+        }
+    }
+    .None // unreachable; satisfies the checker if it cannot see the loop exits
+}
+
+// Validate decoded runs against volume geometry and convert to byte
+// extents. Rejects: extent past end of volume, total $MFT bytes beyond
+// mft_valid_data_length rounded up to a cluster, zero/overflowing sizes.
+// Sparse runs are kept as zero-fill extents (should not occur in $MFT
+// $DATA; counted in FRAME_END so the parent can label the snapshot).
+pub fn runs_to_extents(
+    runs: [Run],
+    bytes_per_cluster: u64,
+    total_clusters: u64,
+    mft_valid_data_length: u64,
+) -> Option<Vec<Extent>> {
+    if bytes_per_cluster == 0 || total_clusters == 0 {
+        return .None
+    }
+    let extents: Vec<Extent> = []
+    let total_bytes: u64 = 0
+    let i: u64 = 0
+    while i < runs.len() {
+        let run = runs[i].clone()
+        if run.length_clusters > total_clusters {
+            return .None
+        }
+        let byte_length = run.length_clusters * bytes_per_cluster
+        if run.lcn >= 0 {
+            let lcn = run.lcn.to_u64()
+            if lcn > total_clusters || run.length_clusters > total_clusters - lcn {
+                return .None
+            }
+            extents.push(Extent {
+                byte_offset: lcn * bytes_per_cluster,
+                byte_length,
+                sparse: false,
+            })
+        } else {
+            extents.push(Extent { byte_offset: 0, byte_length, sparse: true })
+        }
+        total_bytes = total_bytes + byte_length
+        i = i + 1
+    }
+    // Runlist may cover a little more than valid data (cluster rounding),
+    // never less, and never wildly more.
+    if total_bytes < mft_valid_data_length {
+        return .None
+    }
+    if total_bytes > mft_valid_data_length + bytes_per_cluster * 1024 {
+        return .None
+    }
+    .Some(extents)
+}
+
+// Number of whole records to stream: valid data length rounded DOWN to a
+// record multiple. A torn tail record is never sent.
+pub fn record_count(mft_valid_data_length: u64, record_size: u64) -> u64 {
+    if record_size == 0 {
+        return 0
+    }
+    mft_valid_data_length / record_size
+}
+
+// Records per chunk: CHUNK_BYTES worth, at least 1, always whole records
+// so a chunk boundary is a record boundary (parent parser workers take
+// disjoint record ranges with no reassembly).
+pub fn records_per_chunk(record_size: u64) -> u64 {
+    if record_size == 0 || record_size > CHUNK_BYTES {
+        return 1
+    }
+    CHUNK_BYTES / record_size
+}
+
+// Volume geometry sanity (docs/MFT_HELPER.md §5 step 3). Anything outside
+// these bounds means we misread the struct or the volume is not plain
+// NTFS — abort to walk rather than stream garbage.
+pub fn geometry_sane(v: NtfsVolumeData) -> bool {
+    if v.bytes_per_sector != 512u32 && v.bytes_per_sector != 4096u32 {
+        return false
+    }
+    if v.bytes_per_cluster == 0u32 || v.bytes_per_cluster > 2_097_152u32 {
+        return false
+    }
+    let rec = v.bytes_per_file_record_segment
+    if rec != 1024u32 && rec != 4096u32 {
+        return false
+    }
+    if v.total_clusters <= 0 || v.mft_valid_data_length <= 0 {
+        return false
+    }
+    if v.mft_start_lcn < 0 || v.mft_start_lcn >= v.total_clusters {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Win32 sequence skeleton. Typed, not runtime-proven. Each step maps to
+// docs/MFT_HELPER.md §5; failures report FRAME_ERROR(stage, GetLastError)
+// if the pipe is up, else exit code = stage.
+// ---------------------------------------------------------------------------
+
+pub fn utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+// Write all bytes or fail. ERROR_BROKEN_PIPE here means the parent
+// cancelled/closed — the helper's only stop signal, since the unelevated
+// parent cannot terminate an elevated process.
+pub fn write_all(pipe: WinHandle, buf: [u8]) -> bool needs { Kernel32 } {
+    let sent: u64 = 0
+    while sent < buf.len() {
+        let remaining = buf.len() - sent
+        let this_write = if remaining > 1_048_576 { 1_048_576u32 } else { remaining.to_u32() }
+        let written: u32 = 0
+        // NOTE(draft): @ptr slice passes the buffer base; offsetting into
+        // the buffer for partial writes needs either sub-slicing semantics
+        // verified in CI or a scratch copy. Flagged in docs §8 — do not
+        // assume buf[sent..] exists in Blood 0.0.25.
+        let ok = Kernel32.write_file(pipe, buf, this_write, mut written, .None)
+        if ok == 0 || written == 0u32 {
+            return false
+        }
+        sent = sent + written.to_u64()
+    }
+    true
+}
+
+pub fn send_frame(pipe: WinHandle, frame_type: u8, seq: u32, payload: [u8]) -> bool needs { Kernel32 } {
+    if payload.len() > MAX_FRAME_PAYLOAD {
+        return false
+    }
+    let header = frame_header(frame_type, seq, payload.len().to_u32())
+    if !write_all(pipe, header) {
+        return false
+    }
+    write_all(pipe, payload)
+}
+
+pub fn send_error(pipe: WinHandle, stage: u32, win32_error: u32) needs { Kernel32 } {
+    let payload: Vec<u8> = []
+    push_u32_le(mut payload, stage)
+    push_u32_le(mut payload, win32_error)
+    let _ = send_frame(pipe, FRAME_ERROR, 0u32, payload)
+}
+
+// Entry skeleton. Real argv contract (docs §3): exactly
+//   --elevated-helper --pipe <name> --volume <guid> --nonce <hex32> --mode mft
+// Anything else exits 2 without touching the disk. Parsing/validation of
+// argv is parent-lane integration work; this spike proves the FFI surface
+// and pure logic typecheck together.
+pub fn main() -> u8 {
+    provide { Kernel32 } {
+        let _pid = Kernel32.get_current_process_id()
+        // Sequence (docs/MFT_HELPER.md §5), to be wired in Sprint 3
+        // integration once CI proves the link:
+        //   1. CreateFileW(\\.\pipe\<name>, GENERIC_WRITE, OPEN_EXISTING)
+        //   2. FRAME_HELLO(proto, pid, nonce echo)
+        //   3. CreateFileW(\\?\Volume{<guid>}, GENERIC_READ,
+        //        FILE_SHARE_READ|FILE_SHARE_WRITE, OPEN_EXISTING,
+        //        FILE_FLAG_SEQUENTIAL_SCAN)   // no trailing backslash
+        //   4. DeviceIoControl(FSCTL_GET_NTFS_VOLUME_DATA), check
+        //        bytes_returned == 96, geometry_sane(), FRAME_VOLUME_INFO
+        //   5. Seek mft_start_lcn * bytes_per_cluster, ReadFile record 0,
+        //        extract unnamed $DATA runlist (minimal attr walk),
+        //        decode_runlist + runs_to_extents validation
+        //   6. Stream extents in records_per_chunk() FRAME_MFT_CHUNKs,
+        //        zero-filling sparse runs, seq incrementing from 1
+        //   7. FRAME_END(total_records, total_bytes, sparse_runs), close, 0
+        0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure logic only, runnable on Linux.
+// ---------------------------------------------------------------------------
+
+test "frame header layout" {
+    let h = frame_header(FRAME_MFT_CHUNK, 7u32, 1024u32)
+    assert h.len() == 16
+    assert h[0] == 0x31u8 // "FDM1" little-endian: 31 4D 44 46
+    assert h[1] == 0x4Du8
+    assert h[2] == 0x44u8
+    assert h[3] == 0x46u8
+    assert h[4] == FRAME_MFT_CHUNK
+    assert h[8] == 7u8 // seq LE
+    assert h[12] == 0u8 // 1024 = 0x400 LE
+    assert h[13] == 4u8
+}
+
+test "runlist single run" {
+    // header 0x21: len_size 1, off_size 2; length 0x10; delta +0x1234
+    let runs = decode_runlist([0x21u8, 0x10u8, 0x34u8, 0x12u8, 0x00u8])
+    match runs {
+        .Some(r) => {
+            assert r.len() == 1
+            assert r[0].lcn == 0x1234
+            assert r[0].length_clusters == 16
+        }
+        .None => assert false
+    }
+}
+
+test "runlist sparse and backwards delta" {
+    // sparse run len 4; then len 8, delta -16 from LCN 0 -> invalid alone,
+    // so first place a run at LCN 100: 0x11 len 1 delta 100, sparse, back.
+    let data: Vec<u8> = [0x11u8, 0x01u8, 100u8, 0x01u8, 0x04u8, 0x11u8, 0x08u8, 0xF0u8, 0x00u8]
+    match decode_runlist(data) {
+        .Some(r) => {
+            assert r.len() == 3
+            assert r[0].lcn == 100
+            assert r[1].lcn == -1
+            assert r[1].length_clusters == 4
+            assert r[2].lcn == 84
+            assert r[2].length_clusters == 8
+        }
+        .None => assert false
+    }
+}
+
+test "runlist rejects malformed" {
+    assert decode_runlist([0x21u8, 0x10u8]) == .None // truncated, no terminator
+    assert decode_runlist([0x10u8, 0x05u8, 0x00u8]) == .None // len_size 0
+    assert decode_runlist([0x11u8, 0x00u8, 0x05u8, 0x00u8]) == .None // zero length
+    assert decode_runlist([]) == .None
+}
+
+test "extents validation" {
+    let runs: Vec<Run> = [Run { lcn: 10, length_clusters: 4 }]
+    match runs_to_extents(runs, 4096, 1000, 16384) {
+        .Some(e) => {
+            assert e.len() == 1
+            assert e[0].byte_offset == 40960
+            assert e[0].byte_length == 16384
+            assert !e[0].sparse
+        }
+        .None => assert false
+    }
+    // Past end of volume.
+    assert runs_to_extents(runs, 4096, 12, 16384) == .None
+    // Runlist shorter than valid data length.
+    assert runs_to_extents(runs, 4096, 1000, 32768) == .None
+}
+
+test "chunk planning" {
+    assert record_count(1_048_575, 1024) == 1023
+    assert record_count(0, 1024) == 0
+    assert records_per_chunk(1024) == 4096
+    assert records_per_chunk(4096) == 1024
+    assert records_per_chunk(0) == 1
+}

@@ -1,0 +1,197 @@
+namespace doctor
+
+// FaislaDisk Sprint 3 spike: `doctor` + `bench` (CLI_SPEC §3.5 shape).
+// doctor: what std can tell us about this PC without FFI.
+// bench <path> [--runs N]: repeated timed walk, median/min/max + items/s.
+// Read-only. No app/ edits; integration plan in README.md.
+
+pub fn median_ms(mut xs: Vec<u64>) -> u64 {
+    if xs.len() == 0 { return 0 }
+    xs.sort_by { (a: u64, b: u64) -> std.Ordering => a.cmp(b) }
+    xs[xs.len() / 2]
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    try { std.os.env(name)? } catch {
+        std.NotFound { .. } => fallback
+    }
+}
+
+// Linux-only CPU model + AVX2 from /proc/cpuinfo; "" elsewhere.
+fn linux_cpuinfo() -> (str, str) needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch {
+        std.sys.IoError { .. } => return ("", "")
+        std.Malformed { .. } => return ("", "")
+    }
+    let model = ""
+    let avx2 = "unknown"
+    for line in text.split("\n") {
+        if model == "" && line.starts_with("model name") {
+            let parts = line.split(":")
+            if parts.len() > 1 { model = parts[1].trim().clone() }
+        }
+        if line.starts_with("flags") {
+            avx2 = if line.contains(" avx2 ") || line.contains(" avx2\n") { "yes" } else { "no" }
+        }
+    }
+    (model, avx2)
+}
+
+fn os_name() -> str {
+    match std.os.target() {
+        .Linux => "Linux"
+        .Windows => "Windows"
+        .MacOs => "macOS"
+        .Wasm => "Wasm"
+    }
+}
+
+fn arch_name() -> str {
+    match std.os.host_cpu() {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+}
+
+fn run_doctor() -> str needs { std.sys.Env, std.sys.Fs } {
+    let out = "FaislaDisk doctor — this PC\n"
+    out.push("OS: ${os_name()} (${arch_name()})\n")
+    out.push("FaislaDisk: 0.1.0-alpha (Blood 0.0.25 pinned, BLOOD_CPU=x86-64 build)\n")
+    let (model, avx2) = linux_cpuinfo()
+    if model != "" {
+        out.push("CPU: $model\n")
+        out.push("AVX2: $avx2 (from /proc/cpuinfo flags)\n")
+    } else {
+        // Windows path: env vars are all std gives us without FFI.
+        let cpu = env_or("PROCESSOR_IDENTIFIER", "unknown")
+        out.push("CPU: $cpu (PROCESSOR_IDENTIFIER)\n")
+        out.push("AVX2: unknown — std has no has_avx2(); needs kernel32 IsProcessorFeaturePresent FFI (PF_AVX2=40) or CPUID\n")
+    }
+    out.push("AVX-512 probes (std.cpu): v4=${std.cpu.has_avx512_v4()} vnni=${std.cpu.has_avx512_vnni()} vbmi2=${std.cpu.has_avx512_vbmi2()} bitalg=${std.cpu.has_avx512_bitalg()}\n")
+    let cores = env_or("NUMBER_OF_PROCESSORS", "")
+    if cores != "" {
+        out.push("Logical CPUs: $cores (NUMBER_OF_PROCESSORS)\n")
+    }
+    let user = env_or("USERNAME", env_or("USER", "unknown"))
+    out.push("User: $user\n")
+    out.push("Admin rights: unknown — no std API; needs shell32 IsUserAnAdmin FFI (Windows). Until then assume Standard scan.\n")
+    out.push("Drive type/free space: unknown — no std API; needs kernel32 GetDriveTypeW + GetDiskFreeSpaceExW + GetVolumeInformationW (NTFS check) FFI.\n")
+    out
+}
+
+// Minimal timed walk for bench (counts only; app walker is the real engine).
+struct Count {
+    items: u64 = 0
+    files: u64 = 0
+    bytes: u64 = 0
+    skipped: u64 = 0
+}
+
+fn count_dir(mut c: Count, move dir: str) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            c.skipped = c.skipped + 1
+            return
+        }
+    }
+    for e in entries {
+        let path = if dir.ends_with("/") || dir.ends_with("\\") { "$dir${e.name}" } else { "$dir/${e.name}" }
+        let st = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { .. } => {
+                c.skipped = c.skipped + 1
+                continue
+            }
+        }
+        c.items = c.items + 1
+        match st.kind {
+            .File => {
+                c.files = c.files + 1
+                c.bytes = c.bytes + st.len
+            }
+            .Dir => count_dir(mut c, move path),
+            .Symlink => {}
+            .Other => {}
+        }
+    }
+}
+
+fn run_bench(path: str, runs: u64) -> (str, u8) needs { std.sys.Fs, std.sys.Clock } {
+    let probe = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return ("error: path not found: $path\n", 2)
+    }
+    match probe.kind {
+        .Dir => {}
+        _ => return ("error: not a folder: $path\n", 2)
+    }
+    let times: Vec<u64> = []
+    let last = Count {}
+    let i: u64 = 0
+    while i < runs {
+        let c = Count {}
+        let timer = std.time.Timer.start()
+        count_dir(mut c, path.clone())
+        let ms = timer.elapsed_ms()
+        times.push(ms)
+        last = c
+        i = i + 1
+    }
+    let med = median_ms(mut times.clone())
+    let mn = times[0]
+    let mx = times[0]
+    for t in times {
+        if t < mn { mn = t }
+        if t > mx { mx = t }
+    }
+    let per_sec = if med > 0 { last.items * 1000 / med } else { 0 }
+    let out = "Benchmark: $path ($runs runs, Standard scan)\n"
+    out.push("runs_ms=${times} median_ms=$med min_ms=$mn max_ms=$mx\n")
+    out.push("items=${last.items} files=${last.files} bytes=${last.bytes} skipped=${last.skipped} items_per_sec=$per_sec\n")
+    out.push("First run may be cold-cache; later runs use the OS cache and are faster.\n")
+    (out, 0)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "doctor" {
+            std.sys.Stdio.write_out(run_doctor())?
+            return 0
+        }
+        if args[0] == "bench" {
+            if args.len() < 2 {
+                std.sys.Stdio.write_err_bytes("usage: bench <path> [--runs N]\n")?
+                return 2
+            }
+            let runs: u64 = 5
+            let i: u64 = 2
+            while i + 1 < args.len() {
+                if args[i] == "--runs" {
+                    runs = std.num.parse_u64(args[i + 1]) ?? 5
+                    if runs == 0 { runs = 1 }
+                    if runs > 21 { runs = 21 }
+                }
+                i = i + 1
+            }
+            let (out, code) = run_bench(args[1].clone(), runs)
+            if code == 0 {
+                std.sys.Stdio.write_out(out)?
+            } else {
+                std.sys.Stdio.write_err_bytes(out)?
+            }
+            return code
+        }
+        std.sys.Stdio.write_err_bytes("usage: doctor | bench <path> [--runs N]\n")?
+        2
+    }
+}
+
+test "median" {
+    let a: Vec<u64> = [5, 1, 3]
+    assert median_ms(mut a) == 3
+    let b: Vec<u64> = [10]
+    assert median_ms(mut b) == 10
+    let c: Vec<u64> = []
+    assert median_ms(mut c) == 0
+    let d: Vec<u64> = [4, 1, 9, 2, 7]
+    assert median_ms(mut d) == 4
+}

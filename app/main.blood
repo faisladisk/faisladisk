@@ -34,6 +34,7 @@ pub fn help_text() -> str {
     s.push("Options:\n")
     s.push("  --top N        Max rows to show (1-100000, default 30)\n")
     s.push("  --json         JSON to stdout (progress suppressed)\n")
+    s.push("  --quiet        Suppress scan progress on stderr\n")
     s.push("  --lang en|ur   English or Roman Urdu output (default en)\n")
     s.push("  -h, --help     Show this help\n")
     s.push("  -V, --version  Show version\n")
@@ -63,6 +64,7 @@ pub struct Parsed {
     path: str = ""
     top: u64 = 30
     json: bool = false
+    quiet: bool = false
     lang: str = "en"
 }
 
@@ -87,6 +89,7 @@ fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
     let have_path = false
     let top: u64 = 30
     let json = false
+    let quiet = false
     let lang = "en"
     let opts_done = false
     let i: u64 = 1
@@ -99,6 +102,8 @@ fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
             return Parsed { output: cmd_help_text(cmd) }
         } else if !opts_done && a == "--json" {
             json = true
+        } else if !opts_done && a == "--quiet" {
+            quiet = true
         } else if !opts_done && a == "--top" {
             if i + 1 >= args.len() {
                 return err2("--top needs a value (1-100000)")
@@ -142,7 +147,7 @@ fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
     if !have_path {
         return err2("$cmd needs a path, e.g. 'faisladisk $cmd C:\\' (path is never defaulted)")
     }
-    Parsed { action: cmd.clone(), path, top, json, lang }
+    Parsed { action: cmd.clone(), path, top, json, quiet, lang }
 }
 
 pub fn parse_args(args: Vec<str>) -> Parsed {
@@ -486,7 +491,7 @@ fn run_types(p: Parsed) -> (bool, str, u8) needs { std.sys.Fs } fails { std.Malf
 // ---- entry ------------------------------------------------------------------
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let p = parse_args(std.os.args())
         if p.action == "" {
             if p.to_stderr {
@@ -511,8 +516,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             std.sys.Stdio.write_out(rendered)?
             return code
         }
-        // scan / largest
-        let s = walk_scan(p.path.clone(), p.top)
+        // scan / largest (progress: stderr, 500 ms low-spec throttle,
+        // suppressed for --json/--quiet/non-TTY inside progress_new)
+        let prog = progress_new(p.json, p.quiet, 500, t(p.lang.clone(), "progress.scanning"), false)
+        let s = walk_scan_prog(p.path.clone(), p.top, mut prog)
+        progress_finish(mut prog)
         if !s.ok {
             let msg = fill(t(p.lang.clone(), "error.path_not_found"), "path", p.path.clone())
             std.sys.Stdio.write_err_bytes("$msg\n")?
@@ -583,6 +591,11 @@ test "largest and types parse" {
     assert parse_args(["largest", ".", "--json"]).action == "largest"
     assert parse_args(["largest", ".", "--json"]).json
     assert parse_args(["types", ".", "--top=3"]).top == 3
+}
+
+test "quiet flag parses" {
+    assert parse_args(["scan", ".", "--quiet"]).quiet
+    assert !parse_args(["scan", "."]).quiet
 }
 
 test "bad top and lang" {

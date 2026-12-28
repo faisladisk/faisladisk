@@ -1,7 +1,17 @@
 namespace faisladisk
 
-// FaislaDisk walker module (Sprint 2, Lane 1): reusable folder-walk engine.
-// Adapted from spikes/walk/main.blood (parity-exact vs synthetic manifest).
+// FaislaDisk walker module (Sprint 3, Lane 1): parallel folder-walk engine.
+// 4-worker frontier + par_map design from spikes/parallel (Sprint 2 spike,
+// 2.19x on 40k files), merged behind the same WalkSummary API/results as
+// the Sprint 2 single-threaded walker (parity-exact vs synthetic manifest).
+// Main thread expands a frontier of dirs (accounts files in expanded dirs
+// itself), frontier dirs round-robin into exactly 4 buckets, each bucket
+// scanned by one par_map worker with its own WalkState (no shared mutable
+// state). Partials merge on the main thread; cross-worker hardlink dedup
+// is exact via first-occurrence records of multi-link files. Expanded
+// dirs' subtree totals are reconstructed at finish from direct files +
+// child totals, so top_folders matches the serial walker exactly.
+// Tiny trees (frontier < 2 dirs) scan serially, no pool overhead.
 // Read-only. Symlinks/reparse points are leaves, never followed or opened.
 // Sizes are LOGICAL bytes (Stat.len); allocated-on-disk needs Win32 FFI / MFT
 // and is never fabricated here (FR-02). Public API: see WALK_API.md.
@@ -51,8 +61,34 @@ struct WalkState {
     apparent_bytes: u64 = 0
     unique_bytes: u64 = 0
     seen_ids: std.Set<str> = std.Set.new<str>()
+    multi: Vec<WalkMulti> = []
     largest: Vec<WalkEntry> = []
     dir_totals: Vec<WalkDirTotal> = []
+    expanded: Vec<WalkExpanded> = []
+}
+
+// First occurrence of a multi-link file in one partial; merge uses these
+// to subtract cross-worker hardlink duplicates exactly.
+struct WalkMulti {
+    key: str
+    size: u64
+}
+
+// A directory expanded on the main thread during frontier building.
+// direct_* counts files directly inside it; children are its subdirs
+// (frontier or further expanded). Subtree total rebuilt in walk_finish.
+struct WalkExpanded {
+    path: str
+    is_root: bool
+    direct_bytes: u64
+    direct_files: u64
+    children: Vec<str>
+}
+
+// One par_map work item: a bucket of frontier dirs + retention bound.
+struct WalkBucket {
+    top_n: u64
+    dirs: Vec<str>
 }
 
 fn walk_effective_top(top_n: u64) -> u64 {
@@ -100,9 +136,21 @@ fn walk_account_file(mut w: WalkState, path: str, st: std.sys.Stat) {
         w.zero_byte_files = w.zero_byte_files + 1
     }
     w.apparent_bytes = w.apparent_bytes + st.len
-    let counted_unique = match walk_file_id_key(st) {
-        .Some(key) => w.seen_ids.insert(key),
-        .None => true,
+    // Speed (Sprint 3): nlink<=1 files are unique by definition; skip
+    // file-id formatting + set insert for them (dedup only nlink>1).
+    let counted_unique = if st.nlink <= 1 {
+        true
+    } else {
+        match walk_file_id_key(st) {
+            .Some(key) => {
+                let first = w.seen_ids.insert(key.clone())
+                if first {
+                    w.multi.push(WalkMulti { key, size: st.len })
+                }
+                first
+            }
+            .None => true,
+        }
     }
     if counted_unique {
         w.unique_bytes = w.unique_bytes + st.len
@@ -133,17 +181,36 @@ fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) n
     let subtree_files: u64 = 0
     for e in entries {
         let path = walk_join_path(dir, e.name)
-        let st = try { std.sys.Fs.stat(path)? } catch {
-            std.sys.IoError { .. } => {
-                w.skipped = w.skipped + 1
-                continue
-            }
-        }
-        match st.kind {
+        // Speed (Sprint 3): kind-first — DirEntry.kind from listing;
+        // stat files only (dirs/symlinks need no size). Race-guarded
+        // by re-matching st.kind for files.
+        match e.kind {
             .File => {
-                walk_account_file(mut w, path, st)
-                subtree_bytes = subtree_bytes + st.len
-                subtree_files = subtree_files + 1
+                let st = try { std.sys.Fs.stat(path)? } catch {
+                    std.sys.IoError { .. } => {
+                        w.skipped = w.skipped + 1
+                        continue
+                    }
+                }
+                match st.kind {
+                    .File => {
+                        walk_account_file(mut w, path, st)
+                        subtree_bytes = subtree_bytes + st.len
+                        subtree_files = subtree_files + 1
+                    }
+                    .Dir => {
+                        w.dirs = w.dirs + 1
+                        let (child_bytes, child_files) = walk_scan_dir(mut w, move path, false)
+                        subtree_bytes = subtree_bytes + child_bytes
+                        subtree_files = subtree_files + child_files
+                    }
+                    .Symlink => {
+                        w.symlinks = w.symlinks + 1
+                    }
+                    .Other => {
+                        w.others = w.others + 1
+                    }
+                }
             }
             .Dir => {
                 w.dirs = w.dirs + 1
@@ -165,9 +232,142 @@ fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) n
     (subtree_bytes, subtree_files)
 }
 
+// Expand one directory on the main thread: account its files/symlinks/
+// others into `w`, return its child dirs (counted in w.dirs).
+fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs { std.sys.Fs } {
+    let child_dirs: Vec<str> = []
+    let direct_bytes: u64 = 0
+    let direct_files: u64 = 0
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            w.skipped = w.skipped + 1
+            w.expanded.push(WalkExpanded {
+                path: dir.clone(), is_root, direct_bytes, direct_files,
+                children: child_dirs.clone(),
+            })
+            return child_dirs
+        }
+    }
+    for e in entries {
+        let path = walk_join_path(dir, e.name)
+        // Kind-first, as in walk_scan_dir: stat files only.
+        match e.kind {
+            .File => {
+                let st = try { std.sys.Fs.stat(path)? } catch {
+                    std.sys.IoError { .. } => {
+                        w.skipped = w.skipped + 1
+                        continue
+                    }
+                }
+                match st.kind {
+                    .File => {
+                        walk_account_file(mut w, path, st)
+                        direct_bytes = direct_bytes + st.len
+                        direct_files = direct_files + 1
+                    }
+                    .Dir => {
+                        w.dirs = w.dirs + 1
+                        child_dirs.push(move path)
+                    }
+                    .Symlink => {
+                        w.symlinks = w.symlinks + 1
+                    }
+                    .Other => {
+                        w.others = w.others + 1
+                    }
+                }
+            }
+            .Dir => {
+                w.dirs = w.dirs + 1
+                child_dirs.push(move path)
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+    }
+    w.expanded.push(WalkExpanded {
+        path: dir.clone(), is_root, direct_bytes, direct_files,
+        children: child_dirs.clone(),
+    })
+    child_dirs
+}
+
+// One worker: scan its bucket of frontier dirs into a fresh WalkState.
+fn walk_scan_bucket(bucket: WalkBucket) -> WalkState needs { std.sys.Fs } {
+    let w = WalkState { top_n: bucket.top_n }
+    for d in bucket.dirs {
+        let _ = walk_scan_dir(mut w, move d.clone(), false)
+    }
+    w
+}
+
+// Merge one partial into total. Cross-partial hardlink duplicates: the
+// partial counted its first occurrence as unique; if another partial
+// already did, subtract it back (exact dedup, spike-proven).
+fn walk_merge_into(mut total: WalkState, move part: WalkState, mut global_multi: std.Set<str>) {
+    total.files = total.files + part.files
+    total.dirs = total.dirs + part.dirs
+    total.symlinks = total.symlinks + part.symlinks
+    total.others = total.others + part.others
+    total.skipped = total.skipped + part.skipped
+    total.zero_byte_files = total.zero_byte_files + part.zero_byte_files
+    total.hardlink_aliases = total.hardlink_aliases + part.hardlink_aliases
+    total.apparent_bytes = total.apparent_bytes + part.apparent_bytes
+    total.unique_bytes = total.unique_bytes + part.unique_bytes
+    for m in part.multi {
+        if !global_multi.insert(m.key.clone()) {
+            total.unique_bytes = total.unique_bytes - m.size
+            total.hardlink_aliases = total.hardlink_aliases + 1
+        }
+    }
+    for f in part.largest {
+        walk_consider_largest(mut total, move f.path.clone(), f.size)
+    }
+    for d in part.dir_totals {
+        total.dir_totals.push(WalkDirTotal { path: d.path.clone(), size: d.size, files: d.files })
+    }
+}
+
 fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> WalkSummary {
     let largest = w.largest
     largest.sort_by { (a: WalkEntry, b: WalkEntry) -> std.Ordering => b.size.cmp(a.size) }
+    // Rebuild expanded dirs' subtree totals (direct files + child totals)
+    // so top_folders matches the serial walker; root excluded as before.
+    // Reverse order: children were expanded after their parents.
+    if w.expanded.len() > 0 {
+        let size_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
+        let files_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
+        for d in w.dir_totals {
+            size_by_path.insert(d.path.clone(), d.size)
+            files_by_path.insert(d.path.clone(), d.files)
+        }
+        let ei: u64 = w.expanded.len()
+        while ei > 0 {
+            ei = ei - 1
+            let ex = w.expanded[ei].clone()
+            let sz = ex.direct_bytes
+            let fc = ex.direct_files
+            for c in ex.children {
+                match size_by_path.get_cloned(c.clone()) {
+                    .Some(v) => { sz = sz + v }
+                    .None => {}
+                }
+                match files_by_path.get_cloned(c.clone()) {
+                    .Some(v) => { fc = fc + v }
+                    .None => {}
+                }
+            }
+            size_by_path.insert(ex.path.clone(), sz)
+            files_by_path.insert(ex.path.clone(), fc)
+            if !ex.is_root {
+                w.dir_totals.push(WalkDirTotal { path: ex.path.clone(), size: sz, files: fc })
+            }
+        }
+    }
     let folders = w.dir_totals
     folders.sort_by { (a: WalkDirTotal, b: WalkDirTotal) -> std.Ordering => b.size.cmp(a.size) }
     let top_folders: Vec<WalkDirTotal> = []
@@ -198,7 +398,17 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
 
 // Scan a root that may be a dir, a single file, or a symlink leaf.
 // ok=false only if the root itself cannot be stat'ed. See WALK_API.md.
-pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock } {
+pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+    let prog = Progress {}
+    walk_scan_prog(root, top_n, mut prog)
+}
+
+// Progress variant: frontier dirs are scanned in chunked par_map rounds
+// (16 dirs/round across 4 buckets); progress_tick runs on the main
+// thread between rounds with merged totals. Limitation: one huge
+// frontier dir can delay an update past the interval (no shared
+// counter across workers in Blood 0.0.25 — see PROGRESS_API.md).
+pub fn walk_scan_prog(root: str, top_n: u64, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
     let timer = std.time.Timer.start()
     let w = WalkState { top_n: walk_effective_top(top_n) }
     let st = try { std.sys.Fs.stat(root)? } catch {
@@ -208,7 +418,65 @@ pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.s
     }
     match st.kind {
         .Dir => {
-            let _ = walk_scan_dir(mut w, move root.clone(), true)
+            // Frontier expansion (spike design): only while too few dirs
+            // to feed 4 workers (< 8 = 2/worker). A higher target never
+            // triggers on chain-shaped trees and expansion would consume
+            // the whole tree on the main thread.
+            let pending = walk_expand_dir(mut w, root.clone(), true)
+            while pending.len() > 0 && pending.len() < 8 {
+                let d = try { pending.pop()? } catch {
+                    std.NotFound { .. } => break
+                }
+                let children = walk_expand_dir(mut w, d, false)
+                for c in children {
+                    pending.push(move c.clone())
+                }
+            }
+            progress_tick(mut prog, w.files + w.dirs + w.symlinks + w.others, w.apparent_bytes)
+            if pending.len() < 2 {
+                // Tiny tree: serial scan, no pool overhead.
+                for d in pending {
+                    let _ = walk_scan_dir(mut w, move d.clone(), false)
+                    progress_tick(mut prog, w.files + w.dirs + w.symlinks + w.others, w.apparent_bytes)
+                }
+            } else {
+                let global_multi: std.Set<str> = std.Set.new<str>()
+                // Main partial's multi-link firsts seed the global set.
+                for m in w.multi {
+                    let _ = global_multi.insert(m.key.clone())
+                }
+                // Chunked rounds so progress can tick between merges.
+                // Caller provides the pool: provide { std.sys.Host,
+                // std.tasks.PoolTasks } at main (see WALK_API.md).
+                let start: u64 = 0
+                while start < pending.len() {
+                    let end = if start + 16 < pending.len() { start + 16 } else { pending.len() }
+                    let buckets: Vec<WalkBucket> = [
+                        WalkBucket { top_n: w.top_n, dirs: [] },
+                        WalkBucket { top_n: w.top_n, dirs: [] },
+                        WalkBucket { top_n: w.top_n, dirs: [] },
+                        WalkBucket { top_n: w.top_n, dirs: [] },
+                    ]
+                    let bi: u64 = 0
+                    let di = start
+                    while di < end {
+                        buckets[bi % 4].dirs.push(move pending[di].clone())
+                        bi = bi + 1
+                        di = di + 1
+                    }
+                    let partials = std.tasks.par_map(buckets, walk_scan_bucket)
+                    let pi: u64 = 0
+                    while pi < partials.len() {
+                        match partials.get_cloned(pi) {
+                            .Some(part) => walk_merge_into(mut w, move part, mut global_multi),
+                            .None => {}
+                        }
+                        pi = pi + 1
+                    }
+                    progress_tick(mut prog, w.files + w.dirs + w.symlinks + w.others, w.apparent_bytes)
+                    start = end
+                }
+            }
         }
         .File => {
             walk_account_file(mut w, root.clone(), st)
@@ -249,4 +517,26 @@ test "walk consider largest with top 0 retains nothing" {
     let w = WalkState { top_n: 0 }
     walk_consider_largest(mut w, "a", 10)
     assert w.largest.len() == 0
+}
+
+test "walk merge subtracts cross-partial hardlink duplicate" {
+    let a = WalkState { top_n: 10 }
+    a.files = 1
+    a.apparent_bytes = 8192
+    a.unique_bytes = 8192
+    a.multi.push(WalkMulti { key: "1:2:3", size: 8192 })
+    let total = WalkState { top_n: 10 }
+    total.files = 1
+    total.apparent_bytes = 8192
+    total.unique_bytes = 8192
+    total.multi.push(WalkMulti { key: "1:2:3", size: 8192 })
+    let seen: std.Set<str> = std.Set.new<str>()
+    for m in total.multi {
+        let _ = seen.insert(m.key.clone())
+    }
+    walk_merge_into(mut total, move a, mut seen)
+    assert total.files == 2
+    assert total.apparent_bytes == 16384
+    assert total.unique_bytes == 8192
+    assert total.hardlink_aliases == 1
 }

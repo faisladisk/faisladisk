@@ -1,0 +1,193 @@
+namespace progress
+
+// FaislaDisk Sprint 3 spike: scan progress indicator (CLI_SPEC.md section 4).
+//
+// Rules honoured:
+// - stderr only, one line, carriage-return overwritten, no newline per update
+// - throttled: caller picks interval (500 ms low-spec = 2/s, 250 ms = 4/s)
+// - no fake percentage (total unknown during walk); items + size + rate only
+// - suppressed when stderr is not a TTY, --json, --quiet, or TERM=dumb
+// - first line only after one full interval, so fast scans never flicker
+// - completion clears the line; captured logs contain no progress at all
+// - a stderr write failure disables progress silently, never fails the scan
+//
+// Integration shape (app/): copy this file as app/progress.blood with
+// namespace faisladisk and prog_ prefix (shared-namespace collision rule),
+// or keep names if the integrator prefers. Walker calls tick() with running
+// counters; tick() itself decides whether anything is drawn.
+
+pub struct Progress {
+    pub enabled: bool = false
+    pub interval_ms: u64 = 500
+    pub template: str = "Scanning… {items} items · {size} · {rate}/s"
+    start_ns: u64 = 0
+    last_emit_ns: u64 = 0
+    last_items: u64 = 0
+    last_bytes: u64 = 0
+    last_len: u64 = 0
+    shown: bool = false
+}
+
+// Pure suppression decision (unit-tested). force is a test/demo override
+// only; production callers pass false.
+pub fn progress_enabled(is_tty: bool, json: bool, quiet: bool, term_dumb: bool, force: bool) -> bool {
+    if json || quiet {
+        return false
+    }
+    if force {
+        return true
+    }
+    is_tty && !term_dumb
+}
+
+// Pure throttle decision (unit-tested): emit only when the interval has
+// elapsed since start/last emit AND counters moved.
+pub fn progress_due(elapsed_ms: u64, since_emit_ms: u64, interval_ms: u64, changed: bool, shown: bool) -> bool {
+    if !changed {
+        return false
+    }
+    if !shown {
+        return elapsed_ms >= interval_ms
+    }
+    since_emit_ms >= interval_ms
+}
+
+pub fn group_u64(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    let i: u64 = 0
+    while i < len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1])
+        i = i + 1
+    }
+    out
+}
+
+// Binary units, one decimal. Integration should reuse core format_size.
+pub fn progress_size(bytes: u64) -> str {
+    if bytes < 1024 {
+        return "$bytes B"
+    }
+    let units: std.Vec<str> = ["KiB", "MiB", "GiB", "TiB"]
+    let value = bytes
+    let idx: u64 = 0
+    while value >= 1024 * 1024 && idx < 3 {
+        value = value / 1024
+        idx = idx + 1
+    }
+    let whole = value / 1024
+    let tenth = (value % 1024) * 10 / 1024
+    "$whole.$tenth ${units[idx]}"
+}
+
+pub fn progress_line(template: str, items: u64, bytes: u64, elapsed_ms: u64) -> str {
+    let rate: u64 = if elapsed_ms > 0 { items * 1000 / elapsed_ms } else { 0 }
+    let s = template.replace("{items}", group_u64(items))
+    s = s.replace("{size}", progress_size(bytes))
+    s = s.replace("{rate}", group_u64(rate))
+    s
+}
+
+// interval_ms: 500 on low-spec (N4200 class, spec default), 250 otherwise.
+// template: localised progress.scanning string with {items}/{size}/{rate}.
+pub fn progress_new(json: bool, quiet: bool, interval_ms: u64, template: str, force: bool) -> Progress needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let term_dumb = (std.sys.Env.var("TERM") ?? "") == "dumb"
+    let enabled = progress_enabled(std.sys.Stdio.is_tty(2), json, quiet, term_dumb, force)
+    Progress {
+        enabled,
+        interval_ms: if interval_ms == 0 { 500 } else { interval_ms },
+        template: template.clone(),
+        start_ns: std.sys.Clock.now(),
+    }
+}
+
+fn progress_write(mut p: Progress, text: str) needs { std.sys.Stdio } {
+    let r = try { std.sys.Stdio.write_err_bytes(text)? } catch {
+        std.sys.IoError { .. } => {
+            p.enabled = false
+            return
+        }
+    }
+}
+
+// Call with running totals. Cheap when throttled: one Clock.now() read.
+// Walkers should still batch calls (e.g. every 256 entries or per directory)
+// so even the clock read stays off the per-file hot path on N4200.
+pub fn progress_tick(mut p: Progress, items: u64, bytes: u64) needs { std.sys.Stdio, std.sys.Clock } {
+    if !p.enabled {
+        return
+    }
+    let now = std.sys.Clock.now()
+    let elapsed_ms = (now - p.start_ns) / 1000000
+    let since_ms = if p.shown { (now - p.last_emit_ns) / 1000000 } else { elapsed_ms }
+    let changed = items != p.last_items || bytes != p.last_bytes
+    if !progress_due(elapsed_ms, since_ms, p.interval_ms, changed, p.shown) {
+        return
+    }
+    let line = progress_line(p.template.clone(), items, bytes, elapsed_ms)
+    // Pad over any longer previous line so no tail characters survive.
+    let text = "\r$line"
+    if line.len() < p.last_len {
+        let pad = p.last_len - line.len()
+        let i: u64 = 0
+        while i < pad {
+            text.push(" ")
+            i = i + 1
+        }
+    }
+    progress_write(mut p, text)
+    p.shown = true
+    p.last_emit_ns = now
+    p.last_items = items
+    p.last_bytes = bytes
+    p.last_len = line.len()
+}
+
+// Clear the progress line before the summary prints on stdout.
+pub fn progress_finish(mut p: Progress) needs { std.sys.Stdio } {
+    if !p.enabled || !p.shown {
+        return
+    }
+    let text = "\r"
+    let i: u64 = 0
+    while i < p.last_len {
+        text.push(" ")
+        i = i + 1
+    }
+    text.push("\r")
+    progress_write(mut p, text)
+    p.shown = false
+    p.last_len = 0
+}
+
+test "suppression rules" {
+    assert progress_enabled(true, false, false, false, false)
+    assert !progress_enabled(false, false, false, false, false)
+    assert !progress_enabled(true, true, false, false, false)
+    assert !progress_enabled(true, false, true, false, false)
+    assert !progress_enabled(true, false, false, true, false)
+    assert progress_enabled(false, false, false, true, true)
+    assert !progress_enabled(false, true, false, false, true)
+}
+
+test "throttle rules" {
+    assert !progress_due(100, 100, 500, true, false)
+    assert progress_due(500, 500, 500, true, false)
+    assert !progress_due(900, 400, 500, true, true)
+    assert progress_due(1000, 500, 500, true, true)
+    assert !progress_due(5000, 5000, 500, false, true)
+}
+
+test "formatting" {
+    assert group_u64(0) == "0"
+    assert group_u64(999) == "999"
+    assert group_u64(128440) == "128,440"
+    assert group_u64(37907) == "37,907"
+    assert progress_size(512) == "512 B"
+    assert progress_size(1536) == "1.5 KiB"
+    assert progress_line("Scanning… {items} items · {size} · {rate}/s", 37907, 10547188271, 38182) == "Scanning… 37,907 items · 9.8 GiB · 992/s"
+}

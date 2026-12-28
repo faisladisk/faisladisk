@@ -1,0 +1,57 @@
+namespace progress
+
+// Demo / probe entry. Simulates a 3-second scan (37,907 items, like the
+// first real N4200 Downloads scan) so the throttled stderr line is visible.
+// Flags: --json / --quiet suppress progress; --force bypasses the TTY check
+// (test hook for pipes); --lang ur uses the Roman Urdu template.
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let json = false
+        let quiet = false
+        let force = false
+        let template = "Scanning… {items} items · {size} · {rate}/s"
+        for a in args {
+            if a == "--json" {
+                json = true
+            } else if a == "--quiet" {
+                quiet = true
+            } else if a == "--force" {
+                force = true
+            } else if a == "--lang" {
+                // value handled below by scan of args; kept simple for spike
+            } else if a == "ur" {
+                template = "Scan ho raha hai… {items} cheezein · {size} · {rate}/second"
+            }
+        }
+
+        // Probe: TTY detection + Clock.now() units.
+        let t0 = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.millis(100))
+        let dt = std.sys.Clock.now() - t0
+        std.sys.Stdio.write_out("is_tty(0)=${std.sys.Stdio.is_tty(0)} is_tty(1)=${std.sys.Stdio.is_tty(1)} is_tty(2)=${std.sys.Stdio.is_tty(2)} clock_100ms_delta=$dt\n")?
+
+        let p = progress_new(json, quiet, 500, template, force)
+        std.sys.Stdio.write_out("progress_enabled=${p.enabled}\n")?
+
+        // Simulated walk: 300 batches x 10 ms, counters grow to the real
+        // N4200 Downloads totals. Tick called per batch (batched, not per file).
+        let batch: u64 = 0
+        while batch < 300 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            batch = batch + 1
+            let items = 37907 * batch / 300
+            let bytes = 10547188271 * batch / 300
+            progress_tick(mut p, items, bytes)
+        }
+        progress_finish(mut p)
+
+        if json {
+            std.sys.Stdio.write_out("{\"items\":37907,\"bytes\":10547188271}\n")?
+        } else {
+            std.sys.Stdio.write_out("Done: 37,907 items · 9.8 GiB (stdout summary)\n")?
+        }
+        0
+    }
+}
