@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: "ci-${{ github.ref }}"
   cancel-in-progress: true
 
 env:
@@ -60,7 +60,8 @@ jobs:
               yaml.safe_load(open(f)); print("ok", f)
           for f in sorted(glob.glob("packaging/*.yaml")):
               list(yaml.safe_load_all(open(f))); print("ok", f)
-          PY      - name: Python reference tests (if present)
+          PY
+          - name: Python reference tests (if present)
         run: |
           if ls tests/test_*.py >/dev/null 2>&1; then
             python -m pip install --quiet pytest
@@ -108,7 +109,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $root = Join-Path $env:RUNNER_TEMP "blood-root"          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install-blood.ps1
+          $root = Join-Path $env:RUNNER_TEMP "blood-root"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install-blood.ps1
           powershell -NoProfile -ExecutionPolicy Bypass -File install-blood.ps1 `
             -Version $env:BLOOD_VERSION `
             -ExpectedSha256 $env:BLOOD_SHA256 `
@@ -155,7 +157,8 @@ jobs:
           if ($env:BLOOD_CPU -ne "x86-64") {
             throw "BLOOD_CPU='$env:BLOOD_CPU' — must be x86-64 (N4200 has no AVX2)"
           }
-          $exe = ".\dist\faisladisk.exe"          if (-not (Test-Path $exe)) { throw "dist/faisladisk.exe missing" }
+          $exe = ".\dist\faisladisk.exe"
+          if (-not (Test-Path $exe)) { throw "dist/faisladisk.exe missing" }
           New-Item -ItemType Directory -Force diag | Out-Null
           function Invoke-Smoke([string[]]$CliArgs) {
             $out = & $exe @CliArgs 2>&1 | Out-String
@@ -244,7 +247,7 @@ jobs:
         if: vars.BLOOD_CI_ENABLED == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: faisladisk-windows-x64-${{ github.sha }}
+          name: "faisladisk-windows-x64-${{ github.sha }}"
           path: dist-artifact/
           if-no-files-found: error
           retention-days: 14
