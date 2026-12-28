@@ -1,33 +1,20 @@
-# FaislaDisk CI — Sprint 0 skeleton (DevOps lane, 28 Dec 2026)
+# FaislaDisk CI — Windows build lane integration (28 Dec 2026)
 #
-# STATUS: Linux job is real and should pass today (docs/python checks only).
-# Windows job is a SKELETON: toolchain probe runs always; the Blood install +
-# build steps are gated behind repo variable BLOOD_CI_ENABLED=true and must
-# only be enabled after Lane 1 (toolchain spike) answers the TODO questions
-# below. Nothing in the gated steps is proven yet — do not treat a green
-# probe as a proven Windows build.
+# STATUS: Linux job real hai. Windows job ke gated steps Q3-Q6 lane docs
+# (docs/ci/) se tayyar hain lekin pehla gated run abhi proof hai — green
+# probe ko proven Windows build mat samjho. Enable karne ke steps:
+# docs/ci/ENABLE_STEPS.md (BLOOD_CI_ENABLED=true repo variable).
 #
-# TODO(Lane 1 spike) — exact questions to answer before enabling:
-#   Q1. Which Blood version is pinned in toolchain/PINNED.md, and does that
-#       release actually ship a Windows ZIP? (v0.0.19 did NOT include Windows;
-#       v0.0.22 shipped blood-0.0.22-windows-x86_64.zip + SHA256SUMS.txt.)
-#   Q2. Exact asset names + archive SHA-256 for the pinned version?
-#   Q3. Does tools/install/install.ps1 from that tag accept
-#       -ArchivePath/-ChecksumsPath/-InstallRoot/-NoPathUpdate on a clean
-#       windows-2022 runner, and where does blood.exe land afterwards?
-#   Q4. Does the runner's preinstalled Clang/lld-link/MSVC/SDK satisfy Blood
-#       (Clang 16+, lld-link, MSVC C++ Build Tools, Windows SDK), or must
-#       LLVM be installed (winget install LLVM.LLVM) as a step?
-#   Q5. Exact build command + entry module for this repo
-#       (blood build <entry> -o dist/faisladisk.exe ?) and does
-#       BLOOD_CPU=x86-64 produce an exe that runs on the N4200 (no AVX2)?
-#   Q6. Does `blood test` run on Windows for this package, or Linux-only?
+# Q3 install: upstream install.ps1 pinned tag, -ExpectedSha256 fail-closed.
+# Q4 runner: windows-2022 par LLVM 20.1.8 + VS2022 + SDK preinstalled,
+#    koi LLVM install step nahi; probe assert karta hai.
+# Q5 build: app/ working directory, entry package.blood se (faisladisk.main),
+#    BLOOD_CPU=x86-64 har jagah (N4200, no AVX2).
+# Q6 test: blood test Windows par unproven — pehla gated run proof hoga.
+# FFI spike non-blocking hai (docs/ci/FFI_CI.md promotion rule).
 #
-# Sources for requirements (checked 28 Dec 2026):
-#   https://github.com/anomalyco/blood/issues/4301  (install.ps1 behaviour,
-#     BLOOD_CPU=x86-64 for builds without AVX2, windows.yml)
-#   https://useblood.dev/blog/how-to-install-blood/ (Windows experimental;
-#     Clang 16+, lld-link, MSVC Build Tools, Windows SDK)
+# Sources: docs/ci/Q3_INSTALL.md, Q4_RUNNER.md, Q5_Q6_BUILD.md,
+# FFI_CI.md, ARTIFACT_SMOKE.md; pin toolchain/PINNED.md.
 
 name: CI
 
@@ -45,12 +32,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Pin discipline: exact version + archive SHA-256 live in
-  # toolchain/PINNED.md (Lane 1). Keep this in sync; upgrade only between
-  # sprints/phases, on a branch, with full test pass.
-  BLOOD_VERSION: "0.0.25" # TODO(Lane 1): confirm pinned version
-  # CRITICAL: default Blood tuning is x86-64-v3 (AVX2). Zefi's Pentium N4200
-  # has no AVX2 — every Windows build MUST set this or the exe crashes there.
+  # Pin discipline: exact version + archive SHA-256 toolchain/PINNED.md mein.
+  # Upgrade sirf sprints ke darmiyan, full test pass ke saath.
+  BLOOD_VERSION: "0.0.25"
+  BLOOD_SHA256: "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
+  # CRITICAL: default tuning x86-64-v3 (AVX2) hai. N4200 mein AVX2 nahi —
+  # har Windows build mein ye lazmi hai warna exe wahan crash karega.
   BLOOD_CPU: "x86-64"
 
 jobs:
@@ -73,28 +60,221 @@ jobs:
               yaml.safe_load(open(f)); print("ok", f)
           for f in sorted(glob.glob("packaging/*.yaml")):
               list(yaml.safe_load_all(open(f))); print("ok", f)
-          PY
-
-      - name: Python reference tests (if present)
+          PY      - name: Python reference tests (if present)
         run: |
           if ls tests/test_*.py >/dev/null 2>&1; then
             python -m pip install --quiet pytest
             python -m pytest tests/ -q
           else
-            echo "No python tests yet (Sprint 0) — skipping, not a pass claim."
+            echo "No python tests yet — skipping, not a pass claim."
           fi
 
-      # TODO(Lane 1): once Blood-on-Linux spike passes, add pinned Blood
-      # install + `blood check` / `blood test` steps here.
-
   windows:
-    name: Windows build (skeleton, gated)
-    # Pinned image, NOT windows-latest: spec notes a recent Clang/MSVC
-    # mismatch on windows-latest. Revisit pin deliberately, not by drift.
+    name: Windows build (gated)
+    # Pinned image, windows-latest nahi. Pin jaan boojh kar badlo, drift se nahi.
     runs-on: windows-2022
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - name: Toolchain probe (always runs — evidence, not proof of build)
+      - name: Toolchain probe + assert (Q4)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          # LLVM preinstalled hai (20.1.8, image 20261101.353.1) Chocolatey se;
+          # PATH registration documented nahi, is liye ensure karo.
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvmBin) { $llvmBin | Out-File $env:GITHUB_PATH -Append; $env:Path = "$llvmBin;$env:Path" }
+          clang --version
+          lld-link --version
+          $clangVer = (clang --version | Select-Object -First 1)
+          if ($clangVer -notmatch 'version (\d+)\.' -or [int]$Matches[1] -lt 16) {
+            throw "Clang 16+ required by Blood, found: $clangVer"
+          }
+          Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\Include" |
+            Select-Object -ExpandProperty Name
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+            -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -property installationPath
+          "BLOOD_CPU=$env:BLOOD_CPU (must stay x86-64 for N4200)"
+          "BLOOD_CI_ENABLED=${{ vars.BLOOD_CI_ENABLED }}"
+
+      # ---- Gated steps: repo variable BLOOD_CI_ENABLED=true ----
+      # Settings -> Secrets and variables -> Actions -> Variables.
+      # Steps: docs/ci/ENABLE_STEPS.md
+
+      - name: Install pinned Blood 0.0.25 (Q3)
+        if: vars.BLOOD_CI_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:RUNNER_TEMP "blood-root"          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile install-blood.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File install-blood.ps1 `
+            -Version $env:BLOOD_VERSION `
+            -ExpectedSha256 $env:BLOOD_SHA256 `
+            -InstallRoot $root -NoPathUpdate -SkipDoctor
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed: $LASTEXITCODE" }
+          $blood = Join-Path $root "bin\blood.exe"
+          if (-not (Test-Path $blood)) { throw "blood.exe not at $blood" }
+          & $blood --version
+          (Join-Path $root "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Blood check + test (Q6)
+        if: vars.BLOOD_CI_ENABLED == 'true'
+        shell: pwsh
+        working-directory: app
+        env:
+          BLOOD_CPU: "x86-64"
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build FaislaDisk exe (Q5)
+        if: vars.BLOOD_CI_ENABLED == 'true'
+        shell: pwsh
+        working-directory: app
+        env:
+          BLOOD_CPU: "x86-64" # no AVX2 — N4200-safe, kabhi mat hatao
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:BLOOD_CPU -ne "x86-64") { throw "BLOOD_CPU must be x86-64" }
+          New-Item -ItemType Directory -Force ..\dist | Out-Null
+          blood build --release -o=..\dist\faisladisk.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item ..\dist\faisladisk.exe | Select-Object Name, Length
+
+      - name: Smoke test exe (version, help, scan, error codes)
+        if: vars.BLOOD_CI_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = "Stop"
+          if ($env:BLOOD_CPU -ne "x86-64") {
+            throw "BLOOD_CPU='$env:BLOOD_CPU' — must be x86-64 (N4200 has no AVX2)"
+          }
+          $exe = ".\dist\faisladisk.exe"          if (-not (Test-Path $exe)) { throw "dist/faisladisk.exe missing" }
+          New-Item -ItemType Directory -Force diag | Out-Null
+          function Invoke-Smoke([string[]]$CliArgs) {
+            $out = & $exe @CliArgs 2>&1 | Out-String
+            $code = $LASTEXITCODE
+            "faisladisk $($CliArgs -join ' ')  -> exit $code" |
+              Tee-Object -Append diag/smoke.log
+            $out | Tee-Object -Append diag/smoke.log | Out-Host
+            return @{ Code = $code; Out = $out }
+          }
+          $v = Invoke-Smoke @("--version")
+          if ($v.Code -ne 0 -or $v.Out -notmatch "faisladisk \d+\.\d+\.\d+") {
+            throw "--version failed (exit $($v.Code)): $($v.Out)"
+          }
+          $h = Invoke-Smoke @("--help")
+          if ($h.Code -ne 0) { throw "--help exit $($h.Code)" }
+          $tree = Join-Path $env:RUNNER_TEMP "smoke-tree"
+          New-Item -ItemType Directory -Force "$tree\sub" | Out-Null
+          [IO.File]::WriteAllBytes("$tree\a.bin", (New-Object byte[] 4096))
+          [IO.File]::WriteAllBytes("$tree\sub\b.txt", (New-Object byte[] 128))
+          $s = Invoke-Smoke @("scan", $tree, "--json")
+          if ($s.Code -ne 0) { throw "scan exit $($s.Code)" }
+          $doc = $s.Out | ConvertFrom-Json
+          if ($doc.schema -ne "faisladisk.export/1") {
+            throw "unexpected export schema: $($doc.schema)"
+          }
+          $u = Invoke-Smoke @("scan", $tree, "--lang", "ur")
+          if ($u.Code -ne 0) { throw "scan --lang ur exit $($u.Code)" }
+          $e1 = Invoke-Smoke @("scan")
+          if ($e1.Code -ne 2) { throw "scan-no-path exit $($e1.Code), want 2" }
+          $e2 = Invoke-Smoke @("scan", "$tree\does-not-exist")
+          if ($e2.Code -ne 2) { throw "scan-missing exit $($e2.Code), want 2" }
+          "Smoke OK" | Tee-Object -Append diag/smoke.log
+
+      # ---- FFI spike: NON-BLOCKING jab tak link+smoke proven nahi ----
+      - name: FFI spike check + link + smoke (non-blocking)
+        if: vars.BLOOD_CI_ENABLED == 'true'
+        continue-on-error: true
+        working-directory: src/ffi
+        env:
+          BLOOD_CPU: "x86-64"
+        shell: pwsh
+        run: |
+          blood check          blood build -o "$env:RUNNER_TEMP\ffi-spike.exe"
+          $out = & "$env:RUNNER_TEMP\ffi-spike.exe"
+          Write-Host $out
+          if ($out -notmatch '^tick=[1-9][0-9]*') { throw "FFI smoke failed: $out" }
+
+      - name: Stage artifact bundle + SHA-256
+        if: vars.BLOOD_CI_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "dist-artifact"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item dist/faisladisk.exe, README.md, LICENSE $stage
+          @(
+            "FaislaDisk CI build (not a public release)"
+            "commit: ${{ github.sha }}"
+            "run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            "blood: $env:BLOOD_VERSION"
+            "BLOOD_CPU: $env:BLOOD_CPU"
+            "runner: windows-2022"
+          ) | Set-Content "$stage/BUILD-INFO.txt" -Encoding utf8
+          Push-Location $stage
+          Get-ChildItem faisladisk.exe, README.md, LICENSE |
+            ForEach-Object {
+              "{0}  {1}" -f (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower(), $_.Name
+            } | Set-Content SHA256SUMS.txt -Encoding ascii
+          Pop-Location
+          $exe = Get-Item "$stage/faisladisk.exe"
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          @(
+            "## FaislaDisk Windows CI artifact"
+            ""
+            "| | |"
+            "|---|---|"
+            "| exe size | $($exe.Length) bytes |"
+            "| exe SHA-256 | ``$hash`` |"
+            "| Blood | $env:BLOOD_VERSION |"
+            "| BLOOD_CPU | $env:BLOOD_CPU |"
+          ) | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Get-Content "$stage/SHA256SUMS.txt"
+
+      - name: Upload build artifact
+        if: vars.BLOOD_CI_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: faisladisk-windows-x64-${{ github.sha }}
+          path: dist-artifact/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Collect failure diagnostics
+        if: failure() && vars.BLOOD_CI_ENABLED == 'true'        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          New-Item -ItemType Directory -Force diag | Out-Null
+          @(
+            "BLOOD_VERSION=$env:BLOOD_VERSION"
+            "BLOOD_CPU=$env:BLOOD_CPU"
+            "commit=${{ github.sha }}"
+          ) | Out-File diag/env.txt -Encoding utf8
+          blood --version *>> diag/env.txt
+          clang --version *>> diag/env.txt
+          if (Test-Path dist/faisladisk.exe) {
+            Get-Item dist/faisladisk.exe |
+              Select-Object Name, Length | Out-String >> diag/env.txt
+            (Get-FileHash dist/faisladisk.exe -Algorithm SHA256).Hash >>
+              diag/env.txt
+          } else {
+            "dist/faisladisk.exe: MISSING" >> diag/env.txt
+          }
+          exit 0
+
+      - name: Upload failure diagnostics
+        if: failure() && vars.BLOOD_CI_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: faisladisk-windows-diagnostics-${{ github.sha }}
+          path: diag/
+          if-no-files-found: ignore
+          retention-days: 7
