@@ -1,0 +1,13 @@
+namespace faisladiskwin
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let s = faisladisk.format_size(1048576)
+        std.sys.Stdio.write_out("winpkg proof: $s\n")
+    }
+    0
+}
+
+test "reuse app core via path dep" {
+    assert faisladisk.format_size(1024) == "1.0 KiB"
+}

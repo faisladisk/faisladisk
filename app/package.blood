@@ -2,4 +2,21 @@ Package {
     name: "faisladisk"
     version: "0.1.0"
     entry: "faisladisk.main"
+    // Sprint 5 single-package FFI (docs/WIN_FFI_PATH.md option 1):
+    // Windows links real kernel32; Linux/macOS compile ffi_stub.c
+    // sentinels so dev builds link. Call sites are guarded by
+    // std.os.windows() — the stub is never expected to run.
+    // Symbol list is the audit surface: read-only enumeration only.
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW",
+            "CloseHandle",
+            "GetLastError",
+            "GetTickCount64",
+            "GetFileInformationByHandleEx",
+        ]
+        linux: Link { c_sources: ["ffi_stub.c"] }
+        macos: Link { c_sources: ["ffi_stub.c"] }
+        windows: Link { libs: ["kernel32"] }
+    }
 }

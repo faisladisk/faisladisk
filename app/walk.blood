@@ -13,8 +13,13 @@ namespace faisladisk
 // child totals, so top_folders matches the serial walker exactly.
 // Tiny trees (frontier < 2 dirs) scan serially, no pool overhead.
 // Read-only. Symlinks/reparse points are leaves, never followed or opened.
-// Sizes are LOGICAL bytes (Stat.len); allocated-on-disk needs Win32 FFI / MFT
-// and is never fabricated here (FR-02). Public API: see WALK_API.md.
+// Sizes are LOGICAL bytes (Stat.len). Sprint 5: on Windows the walker
+// enumerates via kernel32 FileIdExtdDirectoryInfo (winffi.blood) and
+// fills allocated/reparse/FileId dedup with allocated_source
+// "dir-enum-extd"; elsewhere (and on any per-dir enum failure falling
+// back to Fs) allocated stays 0 with allocated_source "unknown" —
+// never fabricated (FR-02, docs/ALLOCATED_WIRING.md). Public API:
+// see WALK_API.md.
 // Sibling file in package faisladisk, same namespace as main.blood
 // (blood guide style: internal files keep the parent namespace; siblings
 // call by short name). Public names are Walk*/walk_* prefixed.
@@ -88,6 +93,11 @@ struct WalkState {
     reparse_leaves: u64 = 0
     cloud_placeholders: u64 = 0
     allocated_source: str = "unknown"
+    // Any dir that fell back from enum to Fs poisons the label: the
+    // scan mixed classes, allocated totals are incomplete, so finish
+    // downgrades to "unknown" and zeroes allocated (honest unknown).
+    allocated_fallback: bool = false
+    enum_buf: Vec<u8> = []
     collect_types: bool = false
     types: Vec<WalkTypeTotal> = []
     type_index: std.Map<str, u64> = std.Map.new<str, u64>()
@@ -99,6 +109,8 @@ struct WalkMulti {
     key: str
     size: u64
     allocated: u64 = 0
+    // false = reparse-leaf allocated record (size 0, no alias count).
+    is_file: bool = true
 }
 
 // A directory expanded on the main thread during frontier building.
@@ -110,13 +122,21 @@ struct WalkExpanded {
     direct_bytes: u64
     direct_files: u64
     direct_allocated: u64 = 0
+    own_allocated: u64 = 0
     children: Vec<str>
+}
+
+// A frontier dir awaiting scan; own_allocated is its directory-index
+// allocation as reported by its parent's enumeration (0 on Fs path).
+struct WalkPending {
+    path: str
+    own_allocated: u64 = 0
 }
 
 // One par_map work item: a bucket of frontier dirs + retention bound.
 struct WalkBucket {
     top_n: u64
-    dirs: Vec<str>
+    dirs: Vec<WalkPending>
     collect_types: bool = false
 }
 
@@ -243,17 +263,83 @@ fn walk_join_path(dir: str, name: str) -> str {
     }
 }
 
-// Recursive scan. Returns (apparent logical bytes, file count) of subtree.
-// Unreadable dirs/entries are skipped+counted, never fatal.
-fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) needs { std.sys.Fs } {
+// Account one enumerated regular file (Windows enum path). Every file
+// dedups by 128-bit FileId (no nlink from enumeration — ALLOCATED_WIRING
+// §1); unknown id (0,0) is never deduped. Returns apparent allocated.
+fn walk_account_enum_file(mut w: WalkState, path: str, e: WinffiDirEntry) -> u64 {
+    w.files = w.files + 1
+    if e.logical == 0 {
+        w.zero_byte_files = w.zero_byte_files + 1
+    }
+    w.apparent_bytes = w.apparent_bytes + e.logical
+    w.apparent_allocated = w.apparent_allocated + e.allocated
+    let counted_unique = if e.file_id_lo == 0 && e.file_id_hi == 0 {
+        true
+    } else {
+        let key = "id:${e.file_id_lo}:${e.file_id_hi}"
+        let first = w.seen_ids.insert(key.clone())
+        if first {
+            w.multi.push(WalkMulti { key, size: e.logical, allocated: e.allocated })
+        }
+        first
+    }
+    if counted_unique {
+        w.unique_bytes = w.unique_bytes + e.logical
+        w.unique_allocated = w.unique_allocated + e.allocated
+    } else {
+        w.hardlink_aliases = w.hardlink_aliases + 1
+    }
+    if w.collect_types {
+        walk_type_add_n(mut w, walk_ext_of_name(path.clone()), 1, e.logical)
+    }
+    walk_consider_largest(mut w, move path.clone(), e.logical, e.allocated)
+    e.allocated
+}
+
+// Account one enumerated reparse leaf (junction/symlink/cloud). Never
+// followed or opened. Allocated counts (deduped by FileId in its own
+// key space); logical does not — same meaning as the Fs walk, where
+// symlink leaves contribute no logical bytes. Returns apparent allocated.
+fn walk_account_enum_reparse(mut w: WalkState, e: WinffiDirEntry) -> u64 {
+    w.reparse_leaves = w.reparse_leaves + 1
+    if e.reparse_tag == WINFFI_TAG_SYMLINK {
+        w.symlinks = w.symlinks + 1
+    }
+    if winffi_entry_never_open(e) {
+        w.cloud_placeholders = w.cloud_placeholders + 1
+    }
+    w.apparent_allocated = w.apparent_allocated + e.allocated
+    let counted_unique = if e.file_id_lo == 0 && e.file_id_hi == 0 {
+        true
+    } else {
+        let key = "re:${e.file_id_lo}:${e.file_id_hi}"
+        let first = w.seen_ids.insert(key.clone())
+        if first {
+            w.multi.push(WalkMulti {
+                key, size: 0, allocated: e.allocated, is_file: false,
+            })
+        }
+        first
+    }
+    if counted_unique {
+        w.unique_allocated = w.unique_allocated + e.allocated
+    }
+    e.allocated
+}
+
+// Recursive scan, Fs path. Returns (apparent logical bytes, file count,
+// apparent allocated incl. own dir index) of subtree — allocated is 0
+// here by construction. Unreadable dirs/entries skipped+counted.
+fn walk_scan_dir_fs(mut w: WalkState, move dir: str, is_root: bool, own_allocated: u64) -> (u64, u64, u64) needs { std.sys.Fs, Kernel32 } {
     let entries = try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { .. } => {
             w.skipped = w.skipped + 1
-            return (0, 0)
+            return (0, 0, own_allocated)
         }
     }
     let subtree_bytes: u64 = 0
     let subtree_files: u64 = 0
+    let subtree_allocated: u64 = own_allocated
     for e in entries {
         let path = walk_join_path(dir, e.name)
         // Speed (Sprint 3): kind-first — DirEntry.kind from listing;
@@ -275,9 +361,11 @@ fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) n
                     }
                     .Dir => {
                         w.dirs = w.dirs + 1
-                        let (child_bytes, child_files) = walk_scan_dir(mut w, move path, false)
+                        let (child_bytes, child_files, child_alloc) =
+                            walk_scan_dir(mut w, move path, false, 0)
                         subtree_bytes = subtree_bytes + child_bytes
                         subtree_files = subtree_files + child_files
+                        subtree_allocated = subtree_allocated + child_alloc
                     }
                     .Symlink => {
                         w.symlinks = w.symlinks + 1
@@ -290,13 +378,15 @@ fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) n
             }
             .Dir => {
                 w.dirs = w.dirs + 1
-                let (child_bytes, child_files) = walk_scan_dir(mut w, move path, false)
+                let (child_bytes, child_files, child_alloc) =
+                    walk_scan_dir(mut w, move path, false, 0)
                 subtree_bytes = subtree_bytes + child_bytes
                 subtree_files = subtree_files + child_files
+                subtree_allocated = subtree_allocated + child_alloc
             }
             .Symlink => {
                 w.symlinks = w.symlinks + 1
-                        w.reparse_leaves = w.reparse_leaves + 1
+                w.reparse_leaves = w.reparse_leaves + 1
             }
             .Other => {
                 w.others = w.others + 1
@@ -304,15 +394,76 @@ fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) n
         }
     }
     if !is_root {
-        w.dir_totals.push(WalkDirTotal { path: dir, size: subtree_bytes, files: subtree_files })
+        w.dir_totals.push(WalkDirTotal {
+            path: dir, size: subtree_bytes, files: subtree_files,
+            allocated: subtree_allocated,
+        })
     }
-    (subtree_bytes, subtree_files)
+    (subtree_bytes, subtree_files, subtree_allocated)
 }
 
-// Expand one directory on the main thread: account its files/symlinks/
-// others into `w`, return its child dirs (counted in w.dirs).
-fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs { std.sys.Fs } {
-    let child_dirs: Vec<str> = []
+// Recursive scan, Windows enum path over already-enumerated entries.
+// Dir index allocation goes to dir_allocated + folder totals, not to
+// file allocated (ALLOCATED_WIRING §1). ADS: AllocationSize is the
+// unnamed stream only; resident files reporting 0 stay 0.
+fn walk_scan_dir_enum(mut w: WalkState, move dir: str, is_root: bool, own_allocated: u64, entries: Vec<WinffiDirEntry>) -> (u64, u64, u64) needs { std.sys.Fs, Kernel32 } {
+    let subtree_bytes: u64 = 0
+    let subtree_files: u64 = 0
+    let subtree_allocated: u64 = own_allocated
+    for e in entries {
+        if winffi_entry_is_dot(e) {
+            continue
+        }
+        let path = walk_join_path(dir, winffi_entry_name(e))
+        if winffi_entry_is_reparse(e) {
+            subtree_allocated = subtree_allocated + walk_account_enum_reparse(mut w, e)
+        } else if winffi_entry_is_dir(e) {
+            w.dirs = w.dirs + 1
+            w.dir_allocated = w.dir_allocated + e.allocated
+            let (child_bytes, child_files, child_alloc) =
+                walk_scan_dir(mut w, move path, false, e.allocated)
+            subtree_bytes = subtree_bytes + child_bytes
+            subtree_files = subtree_files + child_files
+            subtree_allocated = subtree_allocated + child_alloc
+        } else {
+            subtree_bytes = subtree_bytes + e.logical
+            subtree_files = subtree_files + 1
+            subtree_allocated = subtree_allocated
+                + walk_account_enum_file(mut w, path, e)
+        }
+    }
+    if !is_root {
+        w.dir_totals.push(WalkDirTotal {
+            path: dir, size: subtree_bytes, files: subtree_files,
+            allocated: subtree_allocated,
+        })
+    }
+    (subtree_bytes, subtree_files, subtree_allocated)
+}
+
+// Scan dispatcher: Windows enumerates, everything else Fs-walks. An
+// enum failure for a dir (class error, access denied, corrupt buffer)
+// discards partial entries and falls back to Fs for that dir, marking
+// allocated_fallback so the scan is labelled "unknown" (mixed classes
+// must not claim dir-enum-extd). The extern call is dominated by the
+// compile-time std.os.windows() guard (docs/WIN_FFI_PATH.md).
+fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool, own_allocated: u64) -> (u64, u64, u64) needs { std.sys.Fs, Kernel32 } {
+    if std.os.windows() {
+        winffi_ensure_buf(mut w.enum_buf)
+        let (entries, err) = winffi_enum_dir(dir.clone(), mut w.enum_buf)
+        if err == 0u32 {
+            w.allocated_source = "dir-enum-extd"
+            return walk_scan_dir_enum(mut w, move dir, is_root, own_allocated, entries)
+        }
+        w.allocated_fallback = true
+    }
+    walk_scan_dir_fs(mut w, move dir, is_root, own_allocated)
+}
+
+// Expand one directory on the main thread (Fs path): account its
+// files/symlinks/others into `w`, return its child dirs.
+fn walk_expand_dir_fs(mut w: WalkState, dir: str, is_root: bool, own_allocated: u64) -> Vec<WalkPending> needs { std.sys.Fs, Kernel32 } {
+    let child_dirs: Vec<WalkPending> = []
     let direct_bytes: u64 = 0
     let direct_files: u64 = 0
     let entries = try { std.sys.Fs.list(dir)? } catch {
@@ -320,14 +471,14 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs 
             w.skipped = w.skipped + 1
             w.expanded.push(WalkExpanded {
                 path: dir.clone(), is_root, direct_bytes, direct_files,
-                children: child_dirs.clone(),
+                own_allocated, children: [],
             })
             return child_dirs
         }
     }
+    let child_paths: Vec<str> = []
     for e in entries {
         let path = walk_join_path(dir, e.name)
-        // Kind-first, as in walk_scan_dir: stat files only.
         match e.kind {
             .File => {
                 let st = try { std.sys.Fs.stat(path)? } catch {
@@ -344,7 +495,8 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs 
                     }
                     .Dir => {
                         w.dirs = w.dirs + 1
-                        child_dirs.push(move path)
+                        child_paths.push(path.clone())
+                        child_dirs.push(WalkPending { path: move path })
                     }
                     .Symlink => {
                         w.symlinks = w.symlinks + 1
@@ -357,11 +509,12 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs 
             }
             .Dir => {
                 w.dirs = w.dirs + 1
-                child_dirs.push(move path)
+                child_paths.push(path.clone())
+                child_dirs.push(WalkPending { path: move path })
             }
             .Symlink => {
                 w.symlinks = w.symlinks + 1
-                        w.reparse_leaves = w.reparse_leaves + 1
+                w.reparse_leaves = w.reparse_leaves + 1
             }
             .Other => {
                 w.others = w.others + 1
@@ -370,16 +523,63 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool) -> Vec<str> needs 
     }
     w.expanded.push(WalkExpanded {
         path: dir.clone(), is_root, direct_bytes, direct_files,
-        children: child_dirs.clone(),
+        own_allocated, children: child_paths,
     })
     child_dirs
 }
 
+// Expand one directory (Windows enum path): direct files/reparse
+// accounted with allocated; child dirs carry their index allocation.
+fn walk_expand_dir_enum(mut w: WalkState, dir: str, is_root: bool, own_allocated: u64, entries: Vec<WinffiDirEntry>) -> Vec<WalkPending> needs { std.sys.Fs, Kernel32 } {
+    let child_dirs: Vec<WalkPending> = []
+    let child_paths: Vec<str> = []
+    let direct_bytes: u64 = 0
+    let direct_files: u64 = 0
+    let direct_allocated: u64 = 0
+    for e in entries {
+        if winffi_entry_is_dot(e) {
+            continue
+        }
+        let path = walk_join_path(dir, winffi_entry_name(e))
+        if winffi_entry_is_reparse(e) {
+            direct_allocated = direct_allocated + walk_account_enum_reparse(mut w, e)
+        } else if winffi_entry_is_dir(e) {
+            w.dirs = w.dirs + 1
+            w.dir_allocated = w.dir_allocated + e.allocated
+            child_paths.push(path.clone())
+            child_dirs.push(WalkPending { path: move path, own_allocated: e.allocated })
+        } else {
+            direct_bytes = direct_bytes + e.logical
+            direct_files = direct_files + 1
+            direct_allocated = direct_allocated + walk_account_enum_file(mut w, path, e)
+        }
+    }
+    w.expanded.push(WalkExpanded {
+        path: dir.clone(), is_root, direct_bytes, direct_files,
+        direct_allocated, own_allocated, children: child_paths,
+    })
+    child_dirs
+}
+
+// Expand dispatcher, same guard/fallback contract as walk_scan_dir.
+fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool, own_allocated: u64) -> Vec<WalkPending> needs { std.sys.Fs, Kernel32 } {
+    if std.os.windows() {
+        winffi_ensure_buf(mut w.enum_buf)
+        let (entries, err) = winffi_enum_dir(dir.clone(), mut w.enum_buf)
+        if err == 0u32 {
+            w.allocated_source = "dir-enum-extd"
+            return walk_expand_dir_enum(mut w, dir, is_root, own_allocated, entries)
+        }
+        w.allocated_fallback = true
+    }
+    walk_expand_dir_fs(mut w, dir, is_root, own_allocated)
+}
+
 // One worker: scan its bucket of frontier dirs into a fresh WalkState.
-fn walk_scan_bucket(bucket: WalkBucket) -> WalkState needs { std.sys.Fs } {
+fn walk_scan_bucket(bucket: WalkBucket) -> WalkState needs { std.sys.Fs, Kernel32 } {
     let w = WalkState { top_n: bucket.top_n, collect_types: bucket.collect_types }
     for d in bucket.dirs {
-        let _ = walk_scan_dir(mut w, move d.clone(), false)
+        let _ = walk_scan_dir(mut w, d.path.clone(), false, d.own_allocated)
     }
     w
 }
@@ -402,6 +602,12 @@ fn walk_merge_into(mut total: WalkState, move part: WalkState, mut global_multi:
     total.dir_allocated = total.dir_allocated + part.dir_allocated
     total.reparse_leaves = total.reparse_leaves + part.reparse_leaves
     total.cloud_placeholders = total.cloud_placeholders + part.cloud_placeholders
+    if part.allocated_fallback {
+        total.allocated_fallback = true
+    }
+    if part.allocated_source == "dir-enum-extd" {
+        total.allocated_source = "dir-enum-extd"
+    }
     for ty in part.types {
         walk_type_add_n(mut total, ty.ext.clone(), ty.files, ty.bytes)
     }
@@ -409,7 +615,9 @@ fn walk_merge_into(mut total: WalkState, move part: WalkState, mut global_multi:
         if !global_multi.insert(m.key.clone()) {
             total.unique_bytes = total.unique_bytes - m.size
             total.unique_allocated = total.unique_allocated - m.allocated
-            total.hardlink_aliases = total.hardlink_aliases + 1
+            if m.is_file {
+                total.hardlink_aliases = total.hardlink_aliases + 1
+            }
         }
     }
     for f in part.largest {
@@ -429,9 +637,11 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
     if w.expanded.len() > 0 {
         let size_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
         let files_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
+        let alloc_by_path: std.Map<str, u64> = std.Map.new<str, u64>()
         for d in w.dir_totals {
             size_by_path.insert(d.path.clone(), d.size)
             files_by_path.insert(d.path.clone(), d.files)
+            alloc_by_path.insert(d.path.clone(), d.allocated)
         }
         let ei: u64 = w.expanded.len()
         while ei > 0 {
@@ -439,6 +649,7 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
             let ex = w.expanded[ei].clone()
             let sz = ex.direct_bytes
             let fc = ex.direct_files
+            let al = ex.own_allocated + ex.direct_allocated
             for c in ex.children {
                 match size_by_path.get_cloned(c.clone()) {
                     .Some(v) => { sz = sz + v }
@@ -448,12 +659,38 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
                     .Some(v) => { fc = fc + v }
                     .None => {}
                 }
+                match alloc_by_path.get_cloned(c.clone()) {
+                    .Some(v) => { al = al + v }
+                    .None => {}
+                }
             }
             size_by_path.insert(ex.path.clone(), sz)
             files_by_path.insert(ex.path.clone(), fc)
+            alloc_by_path.insert(ex.path.clone(), al)
             if !ex.is_root {
-                w.dir_totals.push(WalkDirTotal { path: ex.path.clone(), size: sz, files: fc })
+                w.dir_totals.push(WalkDirTotal {
+                    path: ex.path.clone(), size: sz, files: fc, allocated: al,
+                })
             }
+        }
+    }
+    // Mixed-class scan (any enum->Fs fallback): allocated is partial,
+    // so report honest unknown — source downgraded, every allocated
+    // field zeroed (ALLOCATED_WIRING: unknown means 0, never partial).
+    if w.allocated_fallback {
+        w.allocated_source = "unknown"
+        w.apparent_allocated = 0
+        w.unique_allocated = 0
+        w.dir_allocated = 0
+        let li: u64 = 0
+        while li < largest.len() {
+            largest[li].allocated = 0
+            li = li + 1
+        }
+        let di2: u64 = 0
+        while di2 < w.dir_totals.len() {
+            w.dir_totals[di2].allocated = 0
+            di2 = di2 + 1
         }
     }
     let folders = w.dir_totals
@@ -495,7 +732,7 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
 
 // Scan a root that may be a dir, a single file, or a symlink leaf.
 // ok=false only if the root itself cannot be stat'ed. See WALK_API.md.
-pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, Kernel32 } {
     let prog = Progress {}
     walk_scan_prog(root, top_n, false, mut prog)
 }
@@ -505,7 +742,7 @@ pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.s
 // thread between rounds with merged totals. Limitation: one huge
 // frontier dir can delay an update past the interval (no shared
 // counter across workers in Blood 0.0.25 — see PROGRESS_API.md).
-pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, Kernel32 } {
     let timer = std.time.Timer.start()
     let w = WalkState { top_n: walk_effective_top(top_n), collect_types }
     let st = try { std.sys.Fs.stat(root)? } catch {
@@ -519,12 +756,12 @@ pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Prog
             // to feed 4 workers (< 8 = 2/worker). A higher target never
             // triggers on chain-shaped trees and expansion would consume
             // the whole tree on the main thread.
-            let pending = walk_expand_dir(mut w, root.clone(), true)
+            let pending = walk_expand_dir(mut w, root.clone(), true, 0)
             while pending.len() > 0 && pending.len() < 8 {
                 let d = try { pending.pop()? } catch {
                     std.NotFound { .. } => break
                 }
-                let children = walk_expand_dir(mut w, d, false)
+                let children = walk_expand_dir(mut w, d.path.clone(), false, d.own_allocated)
                 for c in children {
                     pending.push(move c.clone())
                 }
@@ -533,7 +770,7 @@ pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Prog
             if pending.len() < 2 {
                 // Tiny tree: serial scan, no pool overhead.
                 for d in pending {
-                    let _ = walk_scan_dir(mut w, move d.clone(), false)
+                    let _ = walk_scan_dir(mut w, d.path.clone(), false, d.own_allocated)
                     progress_tick(mut prog, w.files + w.dirs + w.symlinks + w.others, w.apparent_bytes)
                 }
             } else {
@@ -543,8 +780,8 @@ pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Prog
                     let _ = global_multi.insert(m.key.clone())
                 }
                 // Chunked rounds so progress can tick between merges.
-                // Caller provides the pool: provide { std.sys.Host,
-                // std.tasks.PoolTasks } at main (see WALK_API.md).
+                // Caller provides pool + FFI: provide { std.sys.Host,
+                // std.tasks.PoolTasks, Kernel32 } at main (WALK_API.md).
                 let start: u64 = 0
                 while start < pending.len() {
                     let end = if start + 16 < pending.len() { start + 16 } else { pending.len() }
@@ -576,6 +813,8 @@ pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Prog
             }
         }
         .File => {
+            // Single-file root: no enumeration, allocated unknown
+            // (file-probe not implemented — ALLOCATED_WIRING §4.6).
             walk_account_file(mut w, root.clone(), st)
         }
         .Symlink => {
@@ -657,4 +896,60 @@ test "walk type merge sums" {
     assert total.types.len() == 2
     assert total.types[0].files == 5
     assert total.types[0].bytes == 150
+}
+
+test "walk enum accounting dedups allocated by file id" {
+    let w = WalkState { top_n: 10 }
+    let a = WinffiDirEntry {
+        name_utf16: [0x61u16], logical: 100, allocated: 4096,
+        attrs: 0x20u32, reparse_tag: 0u32,
+        file_id_lo: 1, file_id_hi: 0, write_filetime: 0i64,
+    }
+    let _ = walk_account_enum_file(mut w, "/x/a", a)
+    let _ = walk_account_enum_file(mut w, "/x/b", a)
+    assert w.files == 2
+    assert w.apparent_bytes == 200
+    assert w.unique_bytes == 100
+    assert w.apparent_allocated == 8192
+    assert w.unique_allocated == 4096
+    assert w.hardlink_aliases == 1
+    assert w.largest[0].allocated == 4096
+}
+
+test "walk enum reparse leaf allocated only, cloud counted" {
+    let w = WalkState { top_n: 10 }
+    let cloud = WinffiDirEntry {
+        name_utf16: [0x63u16], logical: 1000000, allocated: 0,
+        attrs: WINFFI_ATTR_REPARSE_POINT | WINFFI_ATTR_RECALL_ON_DATA_ACCESS,
+        reparse_tag: 0x9000_001Au32,
+        file_id_lo: 4, file_id_hi: 0, write_filetime: 0i64,
+    }
+    let _ = walk_account_enum_reparse(mut w, cloud)
+    assert w.files == 0
+    assert w.apparent_bytes == 0
+    assert w.reparse_leaves == 1
+    assert w.cloud_placeholders == 1
+    assert w.symlinks == 0
+}
+
+test "walk finish fallback downgrades allocated to unknown zero" {
+    let w = WalkState { top_n: 10 }
+    w.files = 1
+    w.apparent_bytes = 100
+    w.unique_bytes = 100
+    w.apparent_allocated = 4096
+    w.unique_allocated = 4096
+    w.dir_allocated = 4096
+    w.allocated_source = "dir-enum-extd"
+    w.allocated_fallback = true
+    w.largest.push(WalkEntry { path: "/x/a", size: 100, allocated: 4096 })
+    w.dir_totals.push(WalkDirTotal { path: "/x/sub", size: 100, files: 1, allocated: 8192 })
+    let s = walk_finish(move w, "/x", true, 1)
+    assert s.allocated_source == "unknown"
+    assert s.unique_allocated == 0
+    assert s.apparent_allocated == 0
+    assert s.dir_allocated == 0
+    assert s.largest[0].allocated == 0
+    assert s.top_folders[0].allocated == 0
+    assert s.unique_bytes == 100
 }

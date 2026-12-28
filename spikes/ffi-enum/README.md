@@ -16,6 +16,15 @@ UNCOMPILED-ON-WINDOWS** — `blood check` + `blood test` green on Linux
   future fuzz-seed generator): single file, chained entries, symlink tag
   gating, cloud recall attrs (`entry_never_open`), Urdu UTF-16 name,
   corruption cases.
+- Recursive enum accounting (Sprint 5 Lane 3): `enum_account_tree` over
+  synthetic `EnumDir` trees keyed by FileId — apparent vs unique logical/
+  allocated, hardlink allocated dedup once per 128-bit FileId (unknown
+  (0,0) never deduped), dir index allocation separate, reparse/cloud
+  leaves never followed, dot entries ignored, error/missing dirs and
+  ancestor cycles counted skipped. `enum_merge` subtracts cross-worker
+  duplicate unique allocated (parallel merge). 6 new tests, 16/16 total.
+  Production walker still needs paths (largest/top-folders) and a hash
+  set instead of the linear seen-scan.
 - FFI surface typechecks: `shareable extern service Kernel32` with
   `CreateFileW`, `CloseHandle`, `GetLastError`, `GetTickCount64`,
   `GetFileInformationByHandleEx` (buffer variant, `@ptr mut [u8]`).

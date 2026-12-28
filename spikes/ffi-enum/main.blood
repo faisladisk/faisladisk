@@ -347,6 +347,260 @@ pub fn enum_dir(path: str, mut buf: Vec<u8>) -> (Vec<DirEntryInfo>, u32)
     (all, ERR_CORRUPT_BUFFER)
 }
 
+// ---------------------------------------------------------------------------
+// Recursive enum accounting — pure, synthetic-tree tested (Sprint 5 Lane 3).
+//
+// This is the accounting core the Windows walker will run over enum_dir
+// results, mirroring docs/ALLOCATED_WIRING.md: apparent counts every name,
+// unique counts once per 128-bit FileId (hardlink allocated dedup), dir
+// index allocation is separate from file allocated, reparse/cloud entries
+// are leaves (never followed, never opened), unknown FileId (0,0) is never
+// deduped. Directories are keyed by FileId here so the logic is testable
+// without paths; the production walker additionally carries paths for
+// largest/top-folders and replaces the linear seen-scan with a hash set.
+// ---------------------------------------------------------------------------
+
+pub struct EnumTotals {
+    pub files: u64 = 0
+    pub unique_files: u64 = 0
+    pub hardlink_aliases: u64 = 0
+    pub dirs: u64 = 0
+    pub reparse_leaves: u64 = 0
+    pub cloud_placeholders: u64 = 0
+    pub zero_byte_files: u64 = 0
+    pub skipped: u64 = 0
+    pub apparent_logical: u64 = 0
+    pub unique_logical: u64 = 0
+    pub apparent_allocated: u64 = 0
+    pub unique_allocated: u64 = 0
+    pub dir_allocated: u64 = 0
+}
+
+pub struct SeenId {
+    pub lo: u64
+    pub hi: u64
+    pub logical: u64
+    pub allocated: u64
+}
+
+// One enumerated directory in the synthetic tree. error != 0 models an
+// enum_dir failure (access denied / corrupt buffer): counted skipped.
+pub struct EnumDir {
+    pub id_lo: u64
+    pub id_hi: u64
+    pub error: u32 = 0
+    pub entries: Vec<DirEntryInfo> = []
+}
+
+pub struct EnumPartial {
+    pub totals: EnumTotals
+    pub seen: Vec<SeenId> = []
+}
+
+fn seen_contains(seen: Vec<SeenId>, lo: u64, hi: u64) -> bool {
+    for s in seen {
+        if s.lo == lo && s.hi == hi {
+            return true
+        }
+    }
+    false
+}
+
+// Account one file/reparse leaf. Reparse leaves contribute allocated (and
+// logical) to apparent/unique but are not counted as files.
+fn enum_account_leaf(mut p: EnumPartial, e: DirEntryInfo, is_reparse: bool) {
+    if is_reparse {
+        p.totals.reparse_leaves = p.totals.reparse_leaves + 1
+        if entry_never_open(e) {
+            p.totals.cloud_placeholders = p.totals.cloud_placeholders + 1
+        }
+    } else {
+        p.totals.files = p.totals.files + 1
+        if e.logical == 0 {
+            p.totals.zero_byte_files = p.totals.zero_byte_files + 1
+        }
+    }
+    p.totals.apparent_logical = p.totals.apparent_logical + e.logical
+    p.totals.apparent_allocated = p.totals.apparent_allocated + e.allocated
+    // Unknown id: cannot prove aliasing, count unique every time.
+    if e.file_id_lo == 0 && e.file_id_hi == 0 {
+        if !is_reparse {
+            p.totals.unique_files = p.totals.unique_files + 1
+        }
+        p.totals.unique_logical = p.totals.unique_logical + e.logical
+        p.totals.unique_allocated = p.totals.unique_allocated + e.allocated
+        return
+    }
+    if seen_contains(p.seen, e.file_id_lo, e.file_id_hi) {
+        if !is_reparse {
+            p.totals.hardlink_aliases = p.totals.hardlink_aliases + 1
+        }
+        return
+    }
+    p.seen.push(SeenId {
+        lo: e.file_id_lo,
+        hi: e.file_id_hi,
+        logical: e.logical,
+        allocated: e.allocated,
+    })
+    if !is_reparse {
+        p.totals.unique_files = p.totals.unique_files + 1
+    }
+    p.totals.unique_logical = p.totals.unique_logical + e.logical
+    p.totals.unique_allocated = p.totals.unique_allocated + e.allocated
+}
+
+fn is_dot_entry(e: DirEntryInfo) -> bool {
+    if e.name_utf16.len() == 1 {
+        return e.name_utf16[0] == 0x2Eu16
+    }
+    if e.name_utf16.len() == 2 {
+        return e.name_utf16[0] == 0x2Eu16 && e.name_utf16[1] == 0x2Eu16
+    }
+    false
+}
+
+fn find_dir(dirs: Vec<EnumDir>, lo: u64, hi: u64) -> i64 {
+    let i: u64 = 0
+    while i < dirs.len() {
+        if dirs[i].id_lo == lo && dirs[i].id_hi == hi {
+            return i.to_i64()
+        }
+        i = i + 1
+    }
+    -1i64
+}
+
+// Recursive walk. `visited` holds ancestor dir ids: a directory entry
+// pointing back to an ancestor (synthetic cycle; junctions are already
+// leaves) is counted skipped instead of recursing forever.
+fn enum_walk_dir(
+    dirs: Vec<EnumDir>,
+    lo: u64,
+    hi: u64,
+    mut p: EnumPartial,
+    mut visited: Vec<SeenId>,
+) {
+    let idx = find_dir(dirs, lo, hi)
+    if idx < 0 {
+        p.totals.skipped = p.totals.skipped + 1
+        return
+    }
+    let dir = dirs[idx.to_u64()]
+    if dir.error != 0u32 {
+        p.totals.skipped = p.totals.skipped + 1
+        return
+    }
+    visited.push(SeenId { lo: lo, hi: hi, logical: 0, allocated: 0 })
+    for e in dir.entries {
+        if is_dot_entry(e) {
+            continue
+        }
+        if entry_is_dir(e) && !entry_is_reparse(e) {
+            p.totals.dirs = p.totals.dirs + 1
+            p.totals.dir_allocated = p.totals.dir_allocated + e.allocated
+            if seen_contains(visited, e.file_id_lo, e.file_id_hi) {
+                p.totals.skipped = p.totals.skipped + 1
+                continue
+            }
+            enum_walk_dir(dirs, e.file_id_lo, e.file_id_hi, mut p, mut visited)
+        } else {
+            enum_account_leaf(mut p, e, entry_is_reparse(e))
+        }
+    }
+    // Pop this dir: visited is an ancestor stack, siblings may revisit.
+    let kept: Vec<SeenId> = []
+    let i: u64 = 0
+    while i + 1 < visited.len() {
+        kept.push(SeenId {
+            lo: visited[i].lo,
+            hi: visited[i].hi,
+            logical: 0,
+            allocated: 0,
+        })
+        i = i + 1
+    }
+    visited = kept
+}
+
+// Entry point: walk the synthetic tree rooted at (root_lo, root_hi).
+// Root itself is not counted in dirs/dir_allocated (matches app walker).
+pub fn enum_account_tree(
+    dirs: Vec<EnumDir>,
+    root_lo: u64,
+    root_hi: u64,
+) -> EnumPartial {
+    let p = EnumPartial { totals: EnumTotals {} }
+    let visited: Vec<SeenId> = []
+    enum_walk_dir(dirs, root_lo, root_hi, mut p, mut visited)
+    p
+}
+
+// Merge two partials (parallel workers): sums, then subtracts the
+// duplicate unique contribution of any FileId present in both — allocated
+// dedup across workers, exactly like WalkMulti merge in app/walk.blood.
+pub fn enum_merge(move a: EnumPartial, b: EnumPartial) -> EnumPartial {
+    a.totals.files = a.totals.files + b.totals.files
+    a.totals.unique_files = a.totals.unique_files + b.totals.unique_files
+    a.totals.hardlink_aliases =
+        a.totals.hardlink_aliases + b.totals.hardlink_aliases
+    a.totals.dirs = a.totals.dirs + b.totals.dirs
+    a.totals.reparse_leaves = a.totals.reparse_leaves + b.totals.reparse_leaves
+    a.totals.cloud_placeholders =
+        a.totals.cloud_placeholders + b.totals.cloud_placeholders
+    a.totals.zero_byte_files =
+        a.totals.zero_byte_files + b.totals.zero_byte_files
+    a.totals.skipped = a.totals.skipped + b.totals.skipped
+    a.totals.apparent_logical =
+        a.totals.apparent_logical + b.totals.apparent_logical
+    a.totals.unique_logical = a.totals.unique_logical + b.totals.unique_logical
+    a.totals.apparent_allocated =
+        a.totals.apparent_allocated + b.totals.apparent_allocated
+    a.totals.unique_allocated =
+        a.totals.unique_allocated + b.totals.unique_allocated
+    a.totals.dir_allocated = a.totals.dir_allocated + b.totals.dir_allocated
+    for s in b.seen {
+        if seen_contains(a.seen, s.lo, s.hi) {
+            a.totals.unique_files = a.totals.unique_files - 1
+            a.totals.hardlink_aliases = a.totals.hardlink_aliases + 1
+            a.totals.unique_logical = a.totals.unique_logical - s.logical
+            a.totals.unique_allocated = a.totals.unique_allocated - s.allocated
+        } else {
+            a.seen.push(SeenId {
+                lo: s.lo,
+                hi: s.hi,
+                logical: s.logical,
+                allocated: s.allocated,
+            })
+        }
+    }
+    a
+}
+
+// Synthetic entry constructor for accounting tests.
+pub fn synth_entry(
+    name: [u16],
+    logical: u64,
+    allocated: u64,
+    attrs: u32,
+    tag: u32,
+    id_lo: u64,
+    id_hi: u64,
+) -> DirEntryInfo {
+    let units: Vec<u16> = []
+    for u in name { units.push(u) }
+    DirEntryInfo {
+        name_utf16: units,
+        logical: logical,
+        allocated: allocated,
+        attrs: attrs,
+        reparse_tag: tag,
+        file_id_lo: id_lo,
+        file_id_hi: id_hi,
+        write_filetime: 0i64,
+    }
+}
+
 // Smoke entry: tick line proves the kernel32 link in CI (same contract as
 // src/ffi). Real probe mode (`probe <dir>` printing name/logical/allocated/
 // attrs/tag/id lines for the CI fixture asserts) is integration work once
@@ -498,4 +752,133 @@ test "urdu name utf16 round trip" {
     assert entries[0].name_utf16.len() == 4
     assert entries[0].name_utf16[0] == 0x0627u16
     assert entries[0].name_utf16[3] == 0x0648u16
+}
+
+test "recursive enum accounting with allocated dedup" {
+    // root(100): a.txt id1, sub/ id10, junction id11 (leaf)
+    // sub(10): a-hardlink id1, b.bin id2, zero id3, cloud id4 (leaf)
+    let dirs: Vec<EnumDir> = [
+        EnumDir { id_lo: 100, id_hi: 0, entries: [
+            synth_entry([0x61u16], 100, 4096, 0x20u32, 0u32, 1, 0),
+            synth_entry([0x73u16], 0, 4096, ATTR_DIRECTORY, 0u32, 10, 0),
+            synth_entry([0x6Au16], 0, 0, ATTR_DIRECTORY | ATTR_REPARSE_POINT,
+                TAG_JUNCTION, 11, 0),
+        ] },
+        EnumDir { id_lo: 10, id_hi: 0, entries: [
+            synth_entry([0x62u16], 100, 4096, 0x20u32, 0u32, 1, 0),
+            synth_entry([0x63u16], 5000, 8192, 0x20u32, 0u32, 2, 0),
+            synth_entry([0x64u16], 0, 0, 0x20u32, 0u32, 3, 0),
+            synth_entry([0x65u16], 1_000_000, 0,
+                ATTR_REPARSE_POINT | ATTR_RECALL_ON_DATA_ACCESS,
+                0x9000_001Au32, 4, 0),
+        ] },
+    ]
+    let p = enum_account_tree(dirs, 100, 0)
+    assert p.totals.files == 4
+    assert p.totals.unique_files == 3
+    assert p.totals.hardlink_aliases == 1
+    assert p.totals.dirs == 1
+    assert p.totals.dir_allocated == 4096
+    assert p.totals.reparse_leaves == 2
+    assert p.totals.cloud_placeholders == 1
+    assert p.totals.zero_byte_files == 1
+    assert p.totals.skipped == 0
+    // apparent: every name; unique: hardlink id1 once. Cloud logical counts,
+    // allocated 0 (never hydrated). Dir allocated NOT in file allocated.
+    assert p.totals.apparent_logical == 1_005_200
+    assert p.totals.unique_logical == 1_005_100
+    assert p.totals.apparent_allocated == 16_384
+    assert p.totals.unique_allocated == 12_288
+}
+
+test "unknown file id never deduped, hi word distinguishes" {
+    let dirs: Vec<EnumDir> = [
+        EnumDir { id_lo: 100, id_hi: 0, entries: [
+            synth_entry([0x61u16], 10, 4096, 0x20u32, 0u32, 0, 0),
+            synth_entry([0x62u16], 10, 4096, 0x20u32, 0u32, 0, 0),
+            synth_entry([0x63u16], 20, 4096, 0x20u32, 0u32, 5, 1),
+            synth_entry([0x64u16], 20, 4096, 0x20u32, 0u32, 5, 2),
+            synth_entry([0x65u16], 20, 4096, 0x20u32, 0u32, 5, 1),
+        ] },
+    ]
+    let p = enum_account_tree(dirs, 100, 0)
+    assert p.totals.files == 5
+    assert p.totals.unique_files == 4
+    assert p.totals.hardlink_aliases == 1
+    assert p.totals.unique_allocated == 16_384
+    assert p.totals.apparent_allocated == 20_480
+}
+
+test "dot entries ignored, error and missing dirs skipped" {
+    let dirs: Vec<EnumDir> = [
+        EnumDir { id_lo: 100, id_hi: 0, entries: [
+            synth_entry([0x2Eu16], 0, 4096, ATTR_DIRECTORY, 0u32, 100, 0),
+            synth_entry([0x2Eu16, 0x2Eu16], 0, 4096, ATTR_DIRECTORY, 0u32, 99, 0),
+            synth_entry([0x61u16], 0, 4096, ATTR_DIRECTORY, 0u32, 10, 0),
+            synth_entry([0x62u16], 0, 4096, ATTR_DIRECTORY, 0u32, 20, 0),
+            synth_entry([0x63u16], 7, 4096, 0x20u32, 0u32, 1, 0),
+        ] },
+        EnumDir { id_lo: 10, id_hi: 0, error: 5u32, entries: [] },
+        // id20 absent: enumeration never produced it
+    ]
+    let p = enum_account_tree(dirs, 100, 0)
+    assert p.totals.files == 1
+    assert p.totals.dirs == 2
+    assert p.totals.skipped == 2
+    assert p.totals.unique_allocated == 4096
+}
+
+test "ancestor cycle terminates as skipped" {
+    let dirs: Vec<EnumDir> = [
+        EnumDir { id_lo: 100, id_hi: 0, entries: [
+            synth_entry([0x61u16], 0, 4096, ATTR_DIRECTORY, 0u32, 10, 0),
+        ] },
+        EnumDir { id_lo: 10, id_hi: 0, entries: [
+            synth_entry([0x62u16], 0, 4096, ATTR_DIRECTORY, 0u32, 100, 0),
+            synth_entry([0x63u16], 3, 4096, 0x20u32, 0u32, 1, 0),
+        ] },
+    ]
+    let p = enum_account_tree(dirs, 100, 0)
+    assert p.totals.files == 1
+    assert p.totals.dirs == 2
+    assert p.totals.skipped == 1
+}
+
+test "sparse and resident allocated preserved" {
+    let dirs: Vec<EnumDir> = [
+        EnumDir { id_lo: 100, id_hi: 0, entries: [
+            // sparse: 64 MiB logical, 0 allocated
+            synth_entry([0x61u16], 67_108_864, 0, 0x20u32, 0u32, 1, 0),
+            // resident small file: allocated 0, not fabricated to cluster
+            synth_entry([0x62u16], 128, 0, 0x20u32, 0u32, 2, 0),
+        ] },
+    ]
+    let p = enum_account_tree(dirs, 100, 0)
+    assert p.totals.unique_logical == 67_108_992
+    assert p.totals.unique_allocated == 0
+    assert p.totals.apparent_allocated == 0
+}
+
+test "merge partials dedups allocated across workers" {
+    let left: Vec<EnumDir> = [
+        EnumDir { id_lo: 100, id_hi: 0, entries: [
+            synth_entry([0x61u16], 100, 4096, 0x20u32, 0u32, 1, 0),
+            synth_entry([0x62u16], 200, 4096, 0x20u32, 0u32, 2, 0),
+        ] },
+    ]
+    let right: Vec<EnumDir> = [
+        EnumDir { id_lo: 200, id_hi: 0, entries: [
+            synth_entry([0x63u16], 100, 4096, 0x20u32, 0u32, 1, 0),
+            synth_entry([0x64u16], 300, 8192, 0x20u32, 0u32, 3, 0),
+        ] },
+    ]
+    let left_p = enum_account_tree(left, 100, 0)
+    let merged = enum_merge(move left_p, enum_account_tree(right, 200, 0))
+    assert merged.totals.files == 4
+    assert merged.totals.unique_files == 3
+    assert merged.totals.hardlink_aliases == 1
+    assert merged.totals.apparent_allocated == 20_480
+    assert merged.totals.unique_allocated == 16_384
+    assert merged.totals.unique_logical == 600
+    assert merged.seen.len() == 3
 }

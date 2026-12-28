@@ -1,0 +1,318 @@
+namespace doctorffi
+
+// FaislaDisk — doctor FFI draft (Sprint 5 Lane 5).
+//
+// STATUS: UNCOMPILED-ON-WINDOWS. `blood check`/`blood test` on Linux only.
+// Pure classification helpers are fully tested here; the Win32 probe
+// sequence is a typed skeleton whose link + runtime must be proven on
+// the windows-2022 CI runner, then on Zefi's N4200 (expected there:
+// AVX2 = no, admin = no unless elevated, drive C:\ = fixed/NTFS).
+// No app/ wiring in this lane — doctor FFI lands with whatever
+// Windows-only build mechanism Sprint 5 proves for the app binary
+// (docs/DOCTOR_WIRING.md §4: never declare externs in app first).
+//
+// Facts upgraded from honest "unknown" (Sprint 4 doctor on N4200):
+//   AVX2   kernel32 IsProcessorFeaturePresent(PF_AVX2 = 40)
+//   Admin  shell32  IsUserAnAdmin()
+//   Drive  kernel32 GetDriveTypeW + GetVolumeInformationW (NTFS check)
+//                   + GetDiskFreeSpaceExW (free/total)
+
+// ---------------------------------------------------------------------------
+// Constants (Win32 SDK values; re-verify against SDK headers in CI)
+// ---------------------------------------------------------------------------
+
+// PROCESSOR_FEATURE_ID: PF_AVX2_INSTRUCTIONS_AVAILABLE.
+pub const PF_AVX2: u32 = 40u32
+
+// GetDriveTypeW return values.
+pub const DRIVE_UNKNOWN: u32 = 0u32
+pub const DRIVE_NO_ROOT_DIR: u32 = 1u32
+pub const DRIVE_REMOVABLE: u32 = 2u32
+pub const DRIVE_FIXED: u32 = 3u32
+pub const DRIVE_REMOTE: u32 = 4u32
+pub const DRIVE_CDROM: u32 = 5u32
+pub const DRIVE_RAMDISK: u32 = 6u32
+
+extern service Kernel32 {
+    fn is_processor_feature_present(feature: u32) -> i32
+        = "IsProcessorFeaturePresent"
+    fn get_drive_type_w(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    // Volume name / serial / flags not needed: NULLs via Option, only the
+    // filesystem name buffer is read back. @ptr mut = flat u16*.
+    fn get_volume_information_w(
+        @ptr root: [u16],
+        vol_name: Option<std.ffi.Ptr<u16>>,
+        vol_name_size: u32,
+        serial: Option<std.ffi.Ptr<u32>>,
+        max_component: Option<std.ffi.Ptr<u32>>,
+        fs_flags: Option<std.ffi.Ptr<u32>>,
+        @ptr mut fs_name: [u16],
+        fs_name_size: u32,
+    ) -> i32 = "GetVolumeInformationW"
+    // ULARGE_INTEGER out-params as 1-element u64 buffers (@ptr mut = u64*).
+    fn get_disk_free_space_ex_w(
+        @ptr root: [u16],
+        @ptr mut free_available: [u64],
+        @ptr mut total: [u64],
+        @ptr mut total_free: [u64],
+    ) -> i32 = "GetDiskFreeSpaceExW"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+}
+
+extern service Shell32 {
+    fn is_user_an_admin() -> i32 = "IsUserAnAdmin"
+}
+
+// ---------------------------------------------------------------------------
+// Pure classification — tested on Linux, no FFI.
+// Doctor honesty rule: a failed probe is "unknown", never a guessed no.
+// ---------------------------------------------------------------------------
+
+pub struct DoctorFfiFacts {
+    pub avx2: str        // "yes" | "no" | "unknown"
+    pub admin: str       // "yes" | "no" | "unknown"
+    pub drive_type: str  // "fixed" | "removable" | ... | "unknown"
+    pub filesystem: str  // "NTFS" | other name | "unknown"
+    pub free_bytes: u64  // 0 when unknown (pair with drive_known)
+    pub total_bytes: u64
+    pub drive_known: bool
+}
+
+// Win32 BOOL: nonzero = TRUE. Only call this when the API itself
+// succeeded; IsProcessorFeaturePresent/IsUserAnAdmin have no failure
+// mode distinct from FALSE, so their result is always yes/no.
+pub fn yes_no(win32_bool: i32) -> str {
+    if win32_bool != 0 {
+        return "yes"
+    }
+    "no"
+}
+
+pub fn drive_type_name(code: u32) -> str {
+    if code == DRIVE_REMOVABLE {
+        return "removable"
+    }
+    if code == DRIVE_FIXED {
+        return "fixed"
+    }
+    if code == DRIVE_REMOTE {
+        return "remote"
+    }
+    if code == DRIVE_CDROM {
+        return "cdrom"
+    }
+    if code == DRIVE_RAMDISK {
+        return "ramdisk"
+    }
+    // DRIVE_UNKNOWN / DRIVE_NO_ROOT_DIR / anything new: unknown,
+    // never guessed (a no-root-dir root path is a caller bug, and
+    // doctor prints unknown rather than inventing a type).
+    "unknown"
+}
+
+// Filesystem name from the UTF-16 buffer GetVolumeInformationW fills
+// (NUL-terminated). ASCII-only decode is enough for fs names
+// (NTFS/FAT32/exFAT/ReFS); non-ASCII units become '?' rather than
+// failing the whole fact. Empty buffer = unknown.
+pub fn fs_name_from_utf16(units: Vec<u16>) -> str {
+    // Match the filesystems doctor cares about by exact UTF-16 units;
+    // anything else non-empty is "other" (doctor only needs the NTFS
+    // answer for Fast-scan eligibility, not a general decoder).
+    let name: Vec<u16> = []
+    for u in units {
+        if u == 0u16 {
+            break
+        }
+        name.push(u)
+    }
+    if name.len() == 0 {
+        return "unknown"
+    }
+    if units_eq(name, [0x4Eu16, 0x54u16, 0x46u16, 0x53u16]) {
+        return "NTFS"
+    }
+    if units_eq(name, [0x65u16, 0x78u16, 0x46u16, 0x41u16, 0x54u16]) {
+        return "exFAT"
+    }
+    if units_eq(name, [0x46u16, 0x41u16, 0x54u16, 0x33u16, 0x32u16]) {
+        return "FAT32"
+    }
+    if units_eq(name, [0x52u16, 0x65u16, 0x46u16, 0x53u16]) {
+        return "ReFS"
+    }
+    if units_eq(name, [0x46u16, 0x41u16, 0x54u16]) {
+        return "FAT"
+    }
+    "other"
+}
+
+pub fn units_eq(a: Vec<u16>, b: Vec<u16>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn fs_is_ntfs(fs_name: str) -> bool {
+    fs_name == "NTFS"
+}
+
+// Free-space percent as tenths (e.g. 423 = 42.3%), integer-only like
+// export percent. total 0 (unknown) -> 0; caller checks drive_known.
+pub fn free_percent_tenths(free_bytes: u64, total_bytes: u64) -> u64 {
+    if total_bytes == 0 {
+        return 0
+    }
+    // free <= total on any sane volume; clamp so a corrupt pair can
+    // never print >100.0%.
+    let free = free_bytes
+    if free > total_bytes {
+        free = total_bytes
+    }
+    (free * 1000) / total_bytes
+}
+
+pub fn utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+// ---------------------------------------------------------------------------
+// Win32 probe skeleton. Typed, not runtime-proven.
+// root must be a drive root like "C:\\" (trailing backslash required
+// by GetDriveTypeW/GetVolumeInformationW). Each fact fails soft to
+// unknown independently — doctor never exits nonzero for a weird PC.
+// ---------------------------------------------------------------------------
+
+pub fn probe(root: str) -> DoctorFfiFacts needs { Kernel32, Shell32 } {
+    let wide = utf16_nul(root)
+    let avx2 = yes_no(Kernel32.is_processor_feature_present(PF_AVX2))
+    let admin = yes_no(Shell32.is_user_an_admin())
+    let drive_type = drive_type_name(Kernel32.get_drive_type_w(wide))
+
+    let fs_buf: Vec<u16> = []
+    let i = 0u64
+    while i < 64 {
+        fs_buf.push(0u16)
+        i = i + 1
+    }
+    let fs_ok = Kernel32.get_volume_information_w(
+        wide,
+        .None,
+        0u32,
+        .None,
+        .None,
+        .None,
+        mut fs_buf,
+        64u32,
+    )
+    let filesystem = "unknown"
+    if fs_ok != 0 {
+        filesystem = fs_name_from_utf16(fs_buf)
+    }
+
+    let free_avail: Vec<u64> = [0u64]
+    let total: Vec<u64> = [0u64]
+    let total_free: Vec<u64> = [0u64]
+    let space_ok = Kernel32.get_disk_free_space_ex_w(
+        wide,
+        mut free_avail,
+        mut total,
+        mut total_free,
+    )
+    let free_bytes = 0u64
+    let total_bytes = 0u64
+    let drive_known = false
+    if space_ok != 0 && total[0] > 0 {
+        // free_available (quota-aware) is what the user can actually
+        // use; total_free is kept by the API but not reported.
+        free_bytes = free_avail[0]
+        total_bytes = total[0]
+        drive_known = true
+    }
+
+    DoctorFfiFacts {
+        avx2: avx2,
+        admin: admin,
+        drive_type: drive_type,
+        filesystem: filesystem,
+        free_bytes: free_bytes,
+        total_bytes: total_bytes,
+        drive_known: drive_known,
+    }
+}
+
+// Smoke entry: tick line proves the kernel32+shell32 link in CI (same
+// contract as src/ffi and spikes/ffi-enum). Real probe printing is
+// integration work once the Windows-only app build path exists.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Kernel32 } {
+        let ticks = Kernel32.get_tick_count64()
+        std.sys.Stdio.write_out("tick=${ticks}\n")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure helpers only, runnable on Linux.
+// ---------------------------------------------------------------------------
+
+test "win32 bool yes no" {
+    assert yes_no(1) == "yes"
+    assert yes_no(-1) == "yes"
+    assert yes_no(0) == "no"
+}
+
+test "drive type names" {
+    assert drive_type_name(DRIVE_FIXED) == "fixed"
+    assert drive_type_name(DRIVE_REMOVABLE) == "removable"
+    assert drive_type_name(DRIVE_REMOTE) == "remote"
+    assert drive_type_name(DRIVE_CDROM) == "cdrom"
+    assert drive_type_name(DRIVE_RAMDISK) == "ramdisk"
+    assert drive_type_name(DRIVE_UNKNOWN) == "unknown"
+    assert drive_type_name(DRIVE_NO_ROOT_DIR) == "unknown"
+    assert drive_type_name(99u32) == "unknown"
+}
+
+test "fs name ntfs" {
+    let units: Vec<u16> = [0x4Eu16, 0x54u16, 0x46u16, 0x53u16, 0u16, 0x58u16]
+    assert fs_name_from_utf16(units) == "NTFS"
+    assert fs_is_ntfs("NTFS")
+    assert !fs_is_ntfs("exFAT")
+    assert !fs_is_ntfs("unknown")
+}
+
+test "fs name empty is unknown" {
+    let zeros: Vec<u16> = [0u16, 0u16]
+    assert fs_name_from_utf16(zeros) == "unknown"
+    let empty: Vec<u16> = []
+    assert fs_name_from_utf16(empty) == "unknown"
+}
+
+test "fs name other and exfat" {
+    let exfat: Vec<u16> = [0x65u16, 0x78u16, 0x46u16, 0x41u16, 0x54u16, 0u16]
+    assert fs_name_from_utf16(exfat) == "exFAT"
+    let weird: Vec<u16> = [0x46u16, 0x41u16, 0x54u16, 0xE9u16, 0u16]
+    assert fs_name_from_utf16(weird) == "other"
+}
+
+test "free percent tenths" {
+    assert free_percent_tenths(50u64, 200u64) == 250
+    assert free_percent_tenths(200u64, 200u64) == 1000
+    assert free_percent_tenths(0u64, 200u64) == 0
+    assert free_percent_tenths(10u64, 0u64) == 0
+    // corrupt pair clamps to 100.0%
+    assert free_percent_tenths(300u64, 200u64) == 1000
+}
+
+test "pf avx2 constant" {
+    assert PF_AVX2 == 40u32
+}

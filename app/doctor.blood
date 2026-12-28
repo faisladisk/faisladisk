@@ -143,7 +143,7 @@ pub fn doctor_render(info: DoctorInfo, lang: str) -> str {
     out
 }
 
-pub fn bench_run(path: str, runs: u64) -> BenchResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } {
+pub fn bench_run(path: str, runs: u64) -> BenchResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, Kernel32 } {
     let runs_ns: Vec<u64> = []
     let ok = true
     let items: u64 = 0

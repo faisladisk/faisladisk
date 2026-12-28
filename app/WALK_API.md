@@ -129,3 +129,43 @@ if !s.ok { /* exit 2, cannot access path */ }
   FFI found. Spike stays in spikes/ffi-enum (parser 10/10); app wiring needs
   a Windows-only build path (separate package/binary or upstream conditional)
   proven in CI before merge.
+
+## Sprint 5 integration update (single-package FFI)
+
+- Windows enumeration is wired into `app/` itself per
+  `docs/WIN_FFI_PATH.md` option 1 — the Sprint 4 blocker above is
+  superseded. `app/winffi.blood` (namespace `faisladisk`, `winffi_`
+  prefix) holds the `shareable extern service Kernel32`, the
+  bounds-checked `FILE_ID_EXTD_DIR_INFO` parser + tests (moved from
+  `spikes/ffi-enum`), and `winffi_enum_dir`. `app/package.blood` carries
+  the 5-symbol `ffi:` block: Windows links `kernel32`, Linux/macOS
+  compile `app/ffi_stub.c` sentinels (never called) so dev builds link.
+- Walk branch: `walk_scan_dir`/`walk_expand_dir` dispatch on
+  `if std.os.windows()` — enum path fills allocated, reparse leaves,
+  cloud placeholders and 128-bit FileId dedup (every file; reparse
+  allocated deduped in its own key space), `allocated_source=
+  "dir-enum-extd"`; Fs path (Linux/macOS) keeps allocated 0 /
+  `"unknown"`. Dir index allocation counts in `dir_allocated` and
+  folder totals, not file allocated; root's own index allocation is
+  not counted (never enumerated as an entry). Reparse logical bytes
+  are not counted (Fs-walk meaning preserved); reparse allocated is.
+- Fallback: an enum failure for a directory (class error 87/50, access
+  denied, corrupt buffer) discards partial entries and Fs-walks that
+  dir; any such fallback marks the scan mixed-class, so
+  `walk_finish` downgrades `allocated_source` to `"unknown"` and
+  zeroes every allocated field (partial allocated is never reported).
+  This deliberately deviates from ALLOCATED_WIRING §4 "never mix /
+  skip" in favour of complete logical counts + honest labelling.
+  Only the extd class is implemented (no idboth/full ladder steps);
+  single-file/symlink roots stay allocated-unknown (no file-probe).
+- Effects: `walk_scan`/`walk_scan_prog`/`bench_run` now also
+  `needs { Kernel32 }`; `main` provides
+  `{ std.sys.Host, std.tasks.PoolTasks, Kernel32 }` (roots-only).
+- The `app-win/` twin package and root `workspace.blood` lane
+  experiments were removed: single-package check/test/dev/release
+  all pass on Linux, so the separate Windows package (WIN_FFI_PATH
+  option 3) is only a fallback if Windows CI fails. Note
+  `docs/ci/SPRINT5_CI.md` still describes the app-win CI path and
+  needs updating to build `app/` on windows-2022.
+- Windows runtime remains UNPROVEN until windows-2022 CI fixtures
+  and the N4200 allocated-vs-Explorer check run.

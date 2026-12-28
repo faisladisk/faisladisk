@@ -1,0 +1,12 @@
+Package {
+    name: "faisladisk-win"
+    version: "0.1.0"
+    entry: "faisladiskwin.main"
+    deps: [
+        Dep { name: "faisladisk", source: .Path { path: "../applib" } }
+    ]
+    ffi: Ffi {
+        symbols: ["GetTickCount64"]
+        windows: Link { libs: ["kernel32"] }
+    }
+}

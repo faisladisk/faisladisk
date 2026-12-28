@@ -1,0 +1,23 @@
+// FaislaDisk doctor FFI spike — DRAFT, UNCOMPILED-ON-WINDOWS.
+// Sprint 5 Lane 5. Design: docs/DOCTOR_WIRING.md §4 FFI upgrade table.
+// Read-only facts only: AVX2, admin, drive type/filesystem/free space.
+// No write/delete/elevate symbol exists in this package.
+Package {
+    name: "doctor-ffi"
+    version: "0.1.0"
+    entry: "doctorffi.main"
+    ffi: Ffi {
+        symbols: [
+            "IsProcessorFeaturePresent",
+            "IsUserAnAdmin",
+            "GetDriveTypeW",
+            "GetVolumeInformationW",
+            "GetDiskFreeSpaceExW",
+            "GetLastError",
+            "GetTickCount64",
+        ]
+        windows: Link {
+            libs: ["kernel32", "shell32"]
+        }
+    }
+}

@@ -498,7 +498,9 @@ fn render_types(s: WalkSummary, p: Parsed) -> str fails { std.Malformed } {
 // ---- entry ------------------------------------------------------------------
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    // Kernel32: roots-only provide for the extern service; call sites
+    // are std.os.windows()-guarded, Linux links ffi_stub.c sentinels.
+    provide { std.sys.Host, std.tasks.PoolTasks, Kernel32 } {
         let p = parse_args(std.os.args())
         if p.action == "" {
             if p.to_stderr {
