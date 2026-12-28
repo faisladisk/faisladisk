@@ -1,9 +1,12 @@
 // FaislaDisk MFT elevated-helper spike package — DRAFT, UNCOMPILED-ON-WINDOWS.
-// Sprint 3 Lane 5. Design: docs/MFT_HELPER.md. Same-binary `--elevated-helper`
-// mode (ADR-005): open volume GENERIC_READ, FSCTL_GET_NTFS_VOLUME_DATA,
-// bootstrap $MFT record 0, decode its $DATA runlist, stream raw $MFT chunks
-// to the unelevated parent over a named pipe, exit. No write/delete symbol
-// is declared anywhere in this package — audit that claim in this list.
+// Sprint 3 Lane 5 + Sprint 6 Lane 2 (pipe server/client IPC, ShellExecuteEx
+// launch draft). Design: docs/MFT_HELPER.md. Same-binary `--elevated-helper`
+// mode (ADR-005): parent creates the named pipe and elevates via the C shim
+// (helper_shim.c — SHELLEXECUTEINFOW pointer struct Blood cannot express),
+// helper connects as client, opens volume GENERIC_READ, streams $MFT chunks,
+// exit. No write/delete/lock symbol is declared anywhere in this package —
+// audit that claim in this list. helper_shim.c compiles on every OS
+// (common c_sources): real ShellExecuteExW on Windows, stub elsewhere.
 Package {
     name: "mft-helper"
     version: "0.1.0"
@@ -18,9 +21,15 @@ Package {
             "SetFilePointerEx",
             "ReadFile",
             "WriteFile",
+            "CreateNamedPipeW",
+            "ConnectNamedPipe",
+            "DisconnectNamedPipe",
+            "GetNamedPipeClientProcessId",
+            "fd_shell_execute_runas",
         ]
+        common: Link { c_sources: ["helper_shim.c"] }
         windows: Link {
-            libs: ["kernel32"]
+            libs: ["kernel32", "shell32"]
         }
     }
 }

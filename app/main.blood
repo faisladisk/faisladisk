@@ -18,6 +18,7 @@ pub fn help_text() -> str {
     s.push("  faisladisk scan <path> [--top N] [--json] [--lang en|ur]\n")
     s.push("  faisladisk largest <path> [--top N] [--json] [--lang en|ur]\n")
     s.push("  faisladisk types <path> [--top N] [--json] [--lang en|ur]\n")
+    s.push("  faisladisk search <path> <pattern> [--min-size SIZE] [--older-than DUR] [--exclude GLOB] [--top N] [--json] [--lang en|ur]\n")
     s.push("  faisladisk doctor [--lang en|ur]\n")
     s.push("  faisladisk bench <path> [--runs N] [--lang en|ur]\n")
     s.push("  faisladisk --help | --version\n")
@@ -27,7 +28,7 @@ pub fn help_text() -> str {
     s.push("                 largest files with Safe/Review/Do-not-delete verdicts\n")
     s.push("  largest <path> Largest files with verdicts only\n")
     s.push("  types <path>   File-type (extension) breakdown by size\n")
-    s.push("  search         Planned: search by name pattern\n")
+    s.push("  search <path> <pattern>  Search files by name glob (bare word = substring; ? = one byte)\n")
     s.push("  export         Planned: JSON/CSV export\n")
     s.push("  compare        Planned: compare two JSON exports\n")
     s.push("  doctor         Environment self-check (unknown facts labelled)\n")
@@ -38,6 +39,11 @@ pub fn help_text() -> str {
     s.push("  --json         JSON to stdout (progress suppressed)\n")
     s.push("  --quiet        Suppress scan progress on stderr\n")
     s.push("  --runs N       Bench repetitions (1-21, default 5)\n")
+    s.push("  --fast         Fast MFT scan if available; honest Standard fallback notice otherwise\n")
+    s.push("  --standard     Force Standard folder-walk scan\n")
+    s.push("  --min-size S   Search: minimum logical size (500KB, 100MB, bytes)\n")
+    s.push("  --older-than D Search: older than 90d / 6mo / 1y\n")
+    s.push("  --exclude G    Search: exclude glob (repeatable)\n")
     s.push("  --lang en|ur   English or Roman Urdu output (default en)\n")
     s.push("  -h, --help     Show this help\n")
     s.push("  -V, --version  Show version\n")
@@ -70,6 +76,12 @@ pub struct Parsed {
     quiet: bool = false
     lang: str = "en"
     runs: u64 = 5
+    pattern: str = ""
+    min_size: u64 = 0
+    older_than_days: i64 = -1
+    excludes: Vec<str> = []
+    fast: bool = false
+    standard: bool = false
 }
 
 fn err2(msg: str) -> Parsed {
@@ -88,6 +100,28 @@ fn valid_lang(v: str) -> bool {
     v == "en" || v == "ur" || v == "ur-roman" || v == "urdu" || v == "roman-urdu"
 }
 
+fn parse_size(v: str) -> Option<u64> {
+    let mult: u64 = 1
+    let end = v.len()
+    if v.ends_with("KB") { mult = 1024; end = v.len() - 2 }
+    else if v.ends_with("MB") { mult = 1024 * 1024; end = v.len() - 2 }
+    else if v.ends_with("GB") { mult = 1024 * 1024 * 1024; end = v.len() - 2 }
+    else if v.ends_with("B") { end = v.len() - 1 }
+    let n = std.num.parse_u64(v[0..end].clone()) ?? 18446744073709551615
+    if n == 18446744073709551615 { .None } else { .Some(n * mult) }
+}
+
+fn parse_duration_days(v: str) -> Option<i64> {
+    let mult: i64 = 1
+    let end = v.len()
+    if v.ends_with("mo") { mult = 30; end = v.len() - 2 }
+    else if v.ends_with("d") { end = v.len() - 1 }
+    else if v.ends_with("y") { mult = 365; end = v.len() - 1 }
+    else { return .None }
+    let n = std.num.parse_u64(v[0..end].clone()) ?? 18446744073709551615
+    if n == 18446744073709551615 { .None } else { .Some(n.to_i64() * mult) }
+}
+
 fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
     let path = ""
     let have_path = false
@@ -95,6 +129,13 @@ fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
     let json = false
     let quiet = false
     let lang = "en"
+    let pattern = ""
+    let have_pattern = false
+    let min_size: u64 = 0
+    let older_than_days: i64 = -1
+    let excludes: Vec<str> = []
+    let fast = false
+    let standard = false
     let opts_done = false
     let i: u64 = 1
     loop {
@@ -108,6 +149,29 @@ fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
             json = true
         } else if !opts_done && a == "--quiet" {
             quiet = true
+        } else if !opts_done && a == "--fast" {
+            if standard { return err2("--fast and --standard cannot be combined") }
+            fast = true
+        } else if !opts_done && a == "--standard" {
+            if fast { return err2("--fast and --standard cannot be combined") }
+            standard = true
+        } else if !opts_done && (a == "--min-size" || a == "--older-than" || a == "--exclude") {
+            if cmd != "search" { return err2("unknown option '$a' for $cmd") }
+            if i + 1 >= args.len() { return err2("$a needs a value") }
+            i = i + 1
+            if a == "--min-size" {
+                match parse_size(args[i]) {
+                    .Some(n) => { min_size = n }
+                    .None => { return err2("invalid --min-size value '${args[i]}' (e.g. 500KB, 100MB)") }
+                }
+            } else if a == "--older-than" {
+                match parse_duration_days(args[i]) {
+                    .Some(n) => { older_than_days = n }
+                    .None => { return err2("invalid --older-than value '${args[i]}' (e.g. 90d, 6mo, 1y)") }
+                }
+            } else {
+                excludes.push(args[i].clone())
+            }
         } else if !opts_done && a == "--top" {
             if i + 1 >= args.len() {
                 return err2("--top needs a value (1-100000)")
@@ -140,18 +204,30 @@ fn parse_scan_cmd(cmd: str, args: Vec<str>) -> Parsed {
             lang = normalize_lang(v)
         } else if !opts_done && a.starts_with("-") && a != "-" {
             return err2("unknown option '$a' for $cmd")
-        } else if have_path {
-            return err2("unexpected extra argument '$a' ($cmd takes one path)")
-        } else {
+        } else if !have_path {
             path = a
             have_path = true
+        } else if cmd == "search" && !have_pattern {
+            pattern = a
+            have_pattern = true
+        } else {
+            return err2("unexpected extra argument '$a' ($cmd takes one path)")
         }
         i = i + 1
     }
     if !have_path {
         return err2("$cmd needs a path, e.g. 'faisladisk $cmd C:\\' (path is never defaulted)")
     }
-    Parsed { action: cmd.clone(), path, top, json, quiet, lang }
+    if cmd == "search" {
+        if !have_pattern || pattern.len() == 0 {
+            return err2("search needs a pattern, e.g. 'faisladisk search D:\\Downloads *.iso'")
+        }
+        if pattern.len() > 1024 {
+            return err2("search pattern too long (max 1024 bytes)")
+        }
+        if top == 30 { top = 100 }
+    }
+    Parsed { action: cmd.clone(), path, top, json, quiet, lang, pattern, min_size, older_than_days, excludes, fast, standard }
 }
 
 
@@ -190,12 +266,20 @@ fn parse_bench_cmd(args: Vec<str>) -> Parsed {
     let runs: u64 = 5
     let lang = "en"
     let quiet = false
+    let fast = false
+    let standard = false
     let i: u64 = 1
     loop {
         if i >= args.len() { break }
         let a = args[i].clone()
         if a == "--help" || a == "-h" {
-            return Parsed { output: "Usage: faisladisk bench <path> [--runs N] [--lang en|ur]\n" }
+            return Parsed { output: "Usage: faisladisk bench <path> [--runs N] [--fast|--standard] [--lang en|ur]\n" }
+        } else if a == "--fast" {
+            if standard { return err2("--fast and --standard cannot be combined") }
+            fast = true
+        } else if a == "--standard" {
+            if fast { return err2("--fast and --standard cannot be combined") }
+            standard = true
         } else if a == "--json" {
             return err2("--json not supported for bench yet")
         } else if a == "--quiet" {
@@ -231,7 +315,7 @@ fn parse_bench_cmd(args: Vec<str>) -> Parsed {
     if !have_path {
         return err2("bench needs a path, e.g. 'faisladisk bench C:\\' (path is never defaulted)")
     }
-    Parsed { action: "bench", path, lang, quiet, runs }
+    Parsed { action: "bench", path, lang, quiet, runs, fast, standard }
 }
 
 pub fn parse_args(args: Vec<str>) -> Parsed {
@@ -251,7 +335,7 @@ pub fn parse_args(args: Vec<str>) -> Parsed {
         }
         return Parsed { output: help_text() }
     }
-    if cmd == "scan" || cmd == "largest" || cmd == "types" {
+    if cmd == "scan" || cmd == "largest" || cmd == "types" || cmd == "search" {
         return parse_scan_cmd(cmd, args)
     }
     if cmd == "doctor" {
@@ -260,7 +344,7 @@ pub fn parse_args(args: Vec<str>) -> Parsed {
     if cmd == "bench" {
         return parse_bench_cmd(args)
     }
-    if cmd == "search" || cmd == "export" || cmd == "compare" {
+    if cmd == "export" || cmd == "compare" {
         return err2("command '$cmd' is planned but not implemented yet")
     }
     err2("unknown command '$cmd'")
@@ -410,8 +494,12 @@ pub fn render_largest(s: WalkSummary, lang: str) -> str {
 // ---- JSON output ------------------------------------------------------------
 
 fn export_rows(s: WalkSummary, lang: str) -> Vec<ExportRow> {
+    export_rows_of(s.clone(), s.largest.clone(), lang)
+}
+
+fn export_rows_of(s: WalkSummary, entries: Vec<WalkEntry>, lang: str) -> Vec<ExportRow> {
     let rows: Vec<ExportRow> = []
-    for f in s.largest {
+    for f in entries {
         let v = verdict_for(f.path.clone(), false, -1)
         let pct = if s.allocated_source != "unknown" && s.unique_allocated > 0 {
             f.allocated * 1000 / s.unique_allocated
@@ -437,6 +525,10 @@ fn export_rows(s: WalkSummary, lang: str) -> Vec<ExportRow> {
 }
 
 fn render_json(s: WalkSummary, lang: str, view: str) -> str fails { std.Malformed } {
+    render_json_p(s, lang, view, "")?
+}
+
+fn render_json_p(s: WalkSummary, lang: str, view: str, pattern: str) -> str fails { std.Malformed } {
     let items = s.files + s.dirs + s.symlinks + s.others
     let summary = ExportSummary {
         root: s.root.clone(),
@@ -461,8 +553,49 @@ fn render_json(s: WalkSummary, lang: str, view: str) -> str fails { std.Malforme
         allocated_source: s.allocated_source.clone(),
         unique_allocated_bytes: s.unique_allocated,
         view: view.clone(),
+        matched: s.search_matched,
+        matched_bytes: s.search_matched_bytes,
+        pattern: pattern.clone(),
     }
-    json_document(summary, export_rows(s, lang))?
+    let rows = if view == "search" {
+        export_rows_of(s.clone(), s.search_hits.clone(), lang)
+    } else {
+        export_rows(s, lang)
+    }
+    json_document(summary, rows)?
+}
+
+pub fn render_search(s: WalkSummary, p: Parsed) -> str {
+    let lang = p.lang.clone()
+    let out = fill(fill(t(lang.clone(), "search.title"), "pattern", p.pattern.clone()), "path", p.path.clone())
+    out.push("\n")
+    if s.search_matched == 0 {
+        out.push(fill(fill(t(lang.clone(), "search.none"), "pattern", p.pattern.clone()), "path", p.path.clone()))
+        out.push("\n")
+    } else {
+        out.push(fill(fill(t(lang.clone(), "search.found"), "count", "${s.search_matched}"), "size", format_size(s.search_matched_bytes)))
+        out.push("\n\n")
+        for f in s.search_hits {
+            let v = verdict_for(f.path.clone(), false, f.age_days)
+            let label = verdict_label(lang.clone(), v.verdict.clone())
+            out.push("  ${format_size(f.size)}  [$label]  ${f.path}  (${v.rule})\n")
+        }
+        if s.search_matched > s.search_hits.len() {
+            out.push("  ... and ${s.search_matched - s.search_hits.len()} more (raise --top)\n")
+        }
+    }
+    if s.search_excluded > 0 {
+        out.push(fill(t(lang.clone(), "search.excluded"), "count", "${s.search_excluded}"))
+        out.push("\n")
+    }
+    if p.older_than_days >= 0 {
+        out.push(t(lang.clone(), "search.age_unknown"))
+        out.push("\n")
+    }
+    out.push(summary_lines(s, lang))
+    out.push(t(lang, "app.readonly_note"))
+    out.push("\n")
+    out
 }
 
 // ---- types (extension breakdown folded into the walk, Sprint 4) --------
@@ -471,7 +604,7 @@ fn render_json(s: WalkSummary, lang: str, view: str) -> str fails { std.Malforme
 
 fn render_types(s: WalkSummary, p: Parsed) -> str fails { std.Malformed } {
     if p.json {
-        let out = "{\"tool\":\"faisladisk\",\"version\":\"0.1.0-alpha\",\"command\":\"types\",\"root\":\"${json_escape(p.path.clone())?}\",\"files\":${s.files},\"total_bytes\":${s.apparent_bytes},\"skipped\":${s.skipped},\"types\":["
+        let out = "{\"tool\":\"faisladisk\",\"version\":\"0.1.0-alpha\",\"command\":\"types\",\"mode\":\"standard\",\"engine\":\"walk\",\"root\":\"${json_escape(p.path.clone())?}\",\"files\":${s.files},\"total_bytes\":${s.apparent_bytes},\"skipped\":${s.skipped},\"types\":["
         let shown: u64 = 0
         for ty in s.types {
             if shown >= p.top { break }
@@ -515,6 +648,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             return 0
         }
         if p.action == "bench" {
+            if p.fast {
+                std.sys.Stdio.write_err_bytes("${t(p.lang.clone(), "error.fast_unavailable")}\n")?
+            }
             let r = bench_run(p.path.clone(), p.runs)
             if !r.ok {
                 let msg = fill(t(p.lang.clone(), "error.path_not_found"), "path", p.path.clone())
@@ -527,8 +663,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
         }
         // scan / largest (progress: stderr, 500 ms low-spec throttle,
         // suppressed for --json/--quiet/non-TTY inside progress_new)
+        if p.fast {
+            std.sys.Stdio.write_err_bytes("${t(p.lang.clone(), "error.fast_unavailable")}\n")?
+        }
         let prog = progress_new(p.json, p.quiet, 500, t(p.lang.clone(), "progress.scanning"), false)
-        let s = walk_scan_prog(p.path.clone(), p.top, p.action == "types", mut prog)
+        let spec = if p.action == "search" {
+            SearchSpec { pattern: search_normalize_pattern(p.pattern.clone()), min_size: p.min_size, older_than_days: p.older_than_days, top_n: p.top, excludes: p.excludes.clone() }
+        } else {
+            SearchSpec {}
+        }
+        let s = walk_scan_prog_search(p.path.clone(), p.top, p.action == "types", spec, mut prog)
         progress_finish(mut prog)
         if !s.ok {
             let msg = fill(t(p.lang.clone(), "error.path_not_found"), "path", p.path.clone())
@@ -547,8 +691,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             return code
         }
         if p.json {
-            let view = if p.action == "largest" { "largest" } else { "folders" }
-            let doc = try { render_json(s, p.lang.clone(), view)? } catch {
+            let view = if p.action == "largest" { "largest" } else if p.action == "search" { "search" } else { "folders" }
+            let doc = try { render_json_p(s, p.lang.clone(), view, p.pattern.clone())? } catch {
                 std.Malformed { .. } => {
                     std.sys.Stdio.write_err_bytes("error: internal encoding failure\n")?
                     return 3
@@ -557,7 +701,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std
             std.sys.Stdio.write_out(doc)?
             return code
         }
-        if p.action == "largest" {
+        if p.action == "search" {
+            std.sys.Stdio.write_out(render_search(s, p.clone()))?
+        } else if p.action == "largest" {
             std.sys.Stdio.write_out(render_largest(s, p.lang.clone()))?
         } else {
             std.sys.Stdio.write_out(render_scan(s, p.lang.clone()))?
@@ -642,7 +788,8 @@ test "doctor and bench parse" {
     assert run(["bench", ".", "--runs", "0"]).0 == 2
     assert run(["bench", ".", "--runs", "22"]).0 == 2
     assert run(["bench", ".", "--runs", "abc"]).0 == 2
-    assert run(["bench", ".", "--fast"]).0 == 2
+    assert parse_args(["bench", ".", "--fast"]).fast
+    assert run(["bench", ".", "--fast", "--standard"]).0 == 2
     assert run(["bench", ".", "extra"]).0 == 2
 }
 
@@ -668,4 +815,21 @@ test "render scan has verdict column" {
     assert out.contains("total_unique=")
     assert out.contains("big.iso")
     assert out.contains("[Review]")
+}
+
+test "search and fast parse" {
+    let p = parse_args(["search", "D:\\Downloads", "*.iso", "--min-size", "100MB", "--older-than", "90d", "--exclude", "*tmp*"])
+    assert p.action == "search"
+    assert p.pattern == "*.iso"
+    assert p.min_size == 104857600
+    assert p.older_than_days == 90
+    assert p.excludes.len() == 1
+    assert p.top == 100
+    assert run(["search", "."]).0 == 2
+    assert run(["search", ".", "*.iso", "--min-size", "abc"]).0 == 2
+    assert run(["search", ".", "*.iso", "--older-than", "soon"]).0 == 2
+    assert parse_args(["scan", ".", "--fast"]).fast
+    assert parse_args(["scan", ".", "--standard"]).standard
+    assert run(["scan", ".", "--fast", "--standard"]).0 == 2
+    assert run(["scan", ".", "--fastt"]).0 == 2
 }

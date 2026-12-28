@@ -87,6 +87,12 @@ fn en_str(key: str) -> str {
         "bench.unstable" => "Warning: totals changed between runs — the folder changed during benchmarking.",
         "error.runs_value" => "Invalid --runs value '{value}' (expected 1-21).",
         "scan.allocated" => "Allocated on disk: {size} ({bytes} bytes, {source})",
+        "search.title" => "Files matching \"{pattern}\" in {path}",
+        "search.none" => "Nothing matched \"{pattern}\" in {path}.",
+        "search.found" => "{count} files · {size} total",
+        "search.excluded" => "{count} files excluded by --exclude.",
+        "search.age_unknown" => "Note: file ages were unavailable in this scan, so --older-than could not match anything.",
+        "error.fast_unavailable" => "Fast scan (MFT) is not available yet in this build. Falling back to Standard scan (folder walk) — slower, same answers.",
         _ => "",
     }
 }
@@ -165,6 +171,12 @@ fn ur_str(key: str) -> str {
         "bench.unstable" => "Khabardar: martabon ke darmiyan kul jama badal gaya — benchmark ke dauraan folder tabdeel hua.",
         "error.runs_value" => "Ghalat --runs qeemat '{value}' (1-21 honi chahiye).",
         "scan.allocated" => "Disk par asal jagah: {size} ({bytes} bytes, {source})",
+        "search.title" => "{path} mein \"{pattern}\" se milti files",
+        "search.none" => "{path} mein \"{pattern}\" se kuch nahi mila.",
+        "search.found" => "{count} files · kul {size}",
+        "search.excluded" => "--exclude ki wajah se {count} files chhor di gayin.",
+        "search.age_unknown" => "Note: is scan mein files ki umar maloom nahi ho saki, is liye --older-than kuch nahi dhoond saka.",
+        "error.fast_unavailable" => "Tez scan (MFT) is build mein abhi dastiyab nahi hai. Aam scan (folder walk) par wapas ja rahe hain — sust hai, jawab wohi milenge.",
         _ => "",
     }
 }
@@ -256,6 +268,12 @@ pub fn embedded_keys() -> Vec<str> {
         "bench.unstable",
         "error.runs_value",
         "scan.allocated",
+        "search.title",
+        "search.none",
+        "search.found",
+        "search.excluded",
+        "search.age_unknown",
+        "error.fast_unavailable",
     ]
 }
 

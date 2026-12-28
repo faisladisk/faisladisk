@@ -1,0 +1,13 @@
+namespace search
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let spec = SearchSpec { pattern: search_normalize_pattern("iso"), top_n: 10 }
+        let st = SearchState {}
+        search_consider(mut st, spec.clone(), SearchHit { path: "D:\\Downloads\\big.iso", size: 2000 })
+        search_consider(mut st, spec.clone(), SearchHit { path: "D:\\Downloads\\notes.txt", size: 10 })
+        let n = st.matched
+        std.sys.Stdio.write_out("search spike: $n matched\n")?
+        0
+    }
+}

@@ -1,0 +1,23 @@
+// FaislaDisk volume-geometry spike — DRAFT, UNCOMPILED-ON-WINDOWS.
+// Sprint 6 Lane 3. FSCTL_GET_NTFS_VOLUME_DATA (0x00090064) geometry probe:
+// the first thing the elevated MFT helper does after opening the volume
+// (docs/MFT_HELPER.md §5 step 3). Symbol list is the audit surface:
+// read-only volume open + one query IOCTL — no write/delete/lock/dismount
+// symbol exists in this package.
+Package {
+    name: "volume-geometry"
+    version: "0.1.0"
+    entry: "volgeom.main"
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW",
+            "CloseHandle",
+            "GetLastError",
+            "GetTickCount64",
+            "DeviceIoControl",
+        ]
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

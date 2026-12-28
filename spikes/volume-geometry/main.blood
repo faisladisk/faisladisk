@@ -1,0 +1,511 @@
+namespace volgeom
+
+// FaislaDisk — NTFS volume geometry FFI spike (Sprint 6 Lane 3).
+//
+// STATUS: UNCOMPILED-ON-WINDOWS. `blood check`/`blood test` on Linux only.
+// The pure parser (parse_volume_data) is fully tested here against
+// synthetic NTFS_VOLUME_DATA_BUFFER byte buffers; the Win32 sequence
+// (query_volume_geometry) is a typed skeleton whose link + runtime must
+// be proven on windows-2022 CI, then on Zefi's N4200 against `fsutil
+// fsinfo ntfsinfo` (docs/MFT_HELPER.md §5 step 3, §8).
+//
+// Why byte-offset parsing instead of trusting @repr(C) NtfsVolumeData
+// (src/ffi, spikes/mft-helper): the helper must validate geometry BEFORE
+// any offset derived from it is used to seek on an elevated volume
+// handle. Parsing from bytes makes that validation pure, fuzzable and
+// Linux-testable, and removes any dependence on Blood struct padding.
+// The @repr(C) struct remains the cross-check: CI must assert the two
+// agree field-for-field on a real volume.
+//
+// Layout — NTFS_VOLUME_DATA_BUFFER, 96 bytes, little-endian (winioctl.h;
+// re-verify offsets against SDK headers in CI):
+//   0  i64 VolumeSerialNumber
+//   8  i64 NumberSectors
+//  16  i64 TotalClusters
+//  24  i64 FreeClusters
+//  32  i64 TotalReserved
+//  40  u32 BytesPerSector
+//  44  u32 BytesPerCluster
+//  48  u32 BytesPerFileRecordSegment
+//  52  u32 ClustersPerFileRecordSegment
+//  56  i64 MftValidDataLength
+//  64  i64 MftStartLcn
+//  72  i64 Mft2StartLcn
+//  80  i64 MftZoneStart
+//  88  i64 MftZoneEnd
+
+// ---------------------------------------------------------------------------
+// Constants (Win32 SDK values; re-verify in CI)
+// ---------------------------------------------------------------------------
+
+pub const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064u32
+pub const VOLUME_DATA_BYTES: u64 = 96u64
+
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000u32
+pub const INVALID_HANDLE_RAW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_FUNCTION: u32 = 1u32 // non-NTFS volumes land here-ish
+pub const ERROR_NOT_SUPPORTED: u32 = 50u32
+
+// Reject reasons — parent maps these to the localised "Fast scan
+// unavailable" fallback notice; never a retry loop, never a suggestion
+// to disable anything (docs/MFT_HELPER.md §5).
+pub const GEO_OK: u32 = 0u32
+pub const GEO_SHORT_BUFFER: u32 = 1u32 // bytes_returned != 96 or buf < 96
+pub const GEO_BAD_SECTOR: u32 = 2u32
+pub const GEO_BAD_CLUSTER: u32 = 3u32
+pub const GEO_BAD_RECORD: u32 = 4u32
+pub const GEO_BAD_TOTALS: u32 = 5u32 // total/free/reserved/sectors inconsistent
+pub const GEO_BAD_MFT: u32 = 6u32 // mft length/start/zone outside volume
+pub const GEO_OVERFLOW: u32 = 7u32 // derived byte math would overflow u64
+
+@repr(transparent)
+pub struct WinHandle {
+    priv raw: u64
+}
+
+pub fn handle_is_invalid(h: WinHandle) -> bool {
+    h.raw == INVALID_HANDLE_RAW
+}
+
+// NOT shareable: geometry is queried once, single-threaded, by the
+// helper before streaming starts. Non-shareable makes accidental
+// PoolTasks use a compile error (same rule as spikes/mft-helper).
+extern service Kernel32 {
+    fn create_file_w(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security_attrs: Option<std.ffi.Ptr<u8>>,
+        disposition: u32,
+        flags: u32,
+        template_file: Option<WinHandle>,
+    ) -> WinHandle = "CreateFileW"
+
+    fn close_handle(h: WinHandle) -> i32 = "CloseHandle"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+
+    // Byte-buffer variant (vs the @repr(C) struct variant in src/ffi):
+    // output lands in a plain [u8] so parse_volume_data sees exactly the
+    // bytes the kernel wrote, with bytes_returned checked before parsing.
+    fn device_io_control_bytes(
+        h: WinHandle,
+        code: u32,
+        in_buf: Option<std.ffi.Ptr<u8>>,
+        in_size: u32,
+        @ptr mut out: [u8],
+        out_size: u32,
+        mut bytes_returned: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "DeviceIoControl"
+}
+
+// ---------------------------------------------------------------------------
+// Pure logic — tested on Linux, no FFI.
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, Copy)
+pub struct VolumeGeometry {
+    volume_serial: i64
+    number_sectors: u64
+    total_clusters: u64
+    free_clusters: u64
+    total_reserved: u64
+    bytes_per_sector: u32
+    bytes_per_cluster: u32
+    bytes_per_file_record: u32
+    clusters_per_file_record: u32
+    mft_valid_data_length: u64
+    mft_start_lcn: u64
+    mft2_start_lcn: u64
+    mft_zone_start: u64
+    mft_zone_end: u64
+    // Derived, overflow-checked during parse — callers never redo this
+    // math on unvalidated fields.
+    volume_bytes: u64 // total_clusters * bytes_per_cluster
+    free_bytes: u64
+    sectors_per_cluster: u64
+    mft_byte_offset: u64 // mft_start_lcn * bytes_per_cluster (bootstrap seek)
+    mft_record_count: u64 // floor(mft_valid_data_length / record size)
+}
+
+pub fn read_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+pub fn read_i64_le(buf: [u8], off: u64) -> i64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v | (buf[off + i].to_u64() << (i * 8))
+        i = i + 1
+    }
+    v.to_i64()
+}
+
+// Overflow-checked multiply: .None instead of wrapping. Geometry fields
+// are kernel-supplied but treated as untrusted — a misread struct must
+// reject, never wrap into a plausible-looking seek offset.
+pub fn mul_checked(a: u64, b: u64) -> Option<u64> {
+    if a != 0 && b > 0xFFFF_FFFF_FFFF_FFFFu64 / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+pub fn is_power_of_two(v: u64) -> bool {
+    v != 0 && (v & (v - 1)) == 0
+}
+
+// Parse + validate one NTFS_VOLUME_DATA_BUFFER. Returns (geometry,
+// GEO_OK) or (.None, reason). Validation is stricter than
+// spikes/mft-helper geometry_sane(): cross-field consistency (sectors vs
+// clusters, free/reserved within total, cluster/record relationships,
+// MFT zone inside volume) and overflow-checked derived values, because
+// every derived offset is later used on an elevated handle.
+pub fn parse_volume_data(buf: [u8], bytes_returned: u64) -> (Option<VolumeGeometry>, u32) {
+    if bytes_returned != VOLUME_DATA_BYTES || buf.len() < VOLUME_DATA_BYTES {
+        return (.None, GEO_SHORT_BUFFER)
+    }
+    let serial = read_i64_le(buf, 0)
+    let sectors = read_i64_le(buf, 8)
+    let total_clusters_i = read_i64_le(buf, 16)
+    let free_clusters_i = read_i64_le(buf, 24)
+    let reserved_i = read_i64_le(buf, 32)
+    let bps = read_u32_le(buf, 40)
+    let bpc = read_u32_le(buf, 44)
+    let bpfr = read_u32_le(buf, 48)
+    let cpfr = read_u32_le(buf, 52)
+    let mft_valid_i = read_i64_le(buf, 56)
+    let mft_start_i = read_i64_le(buf, 64)
+    let mft2_start_i = read_i64_le(buf, 72)
+    let zone_start_i = read_i64_le(buf, 80)
+    let zone_end_i = read_i64_le(buf, 88)
+
+    if bps != 512u32 && bps != 4096u32 {
+        return (.None, GEO_BAD_SECTOR)
+    }
+    // Cluster: power of two, at least one sector, at most 2 MiB (largest
+    // NTFS cluster size), whole multiple of the sector size.
+    if bpc == 0u32 || bpc > 2_097_152u32 || !is_power_of_two(bpc.to_u64())
+        || bpc < bps || bpc % bps != 0u32 {
+        return (.None, GEO_BAD_CLUSTER)
+    }
+    if bpfr != 1024u32 && bpfr != 4096u32 {
+        return (.None, GEO_BAD_RECORD)
+    }
+    // ClustersPerFileRecordSegment is only meaningful when a record spans
+    // whole clusters (record >= cluster); when cluster > record NTFS
+    // reports 0 or 1 depending on version, so only reject values that
+    // contradict a whole-cluster record.
+    if bpfr >= bpc && cpfr != bpfr / bpc {
+        return (.None, GEO_BAD_RECORD)
+    }
+    if sectors <= 0 || total_clusters_i <= 0 || free_clusters_i < 0
+        || reserved_i < 0 || free_clusters_i > total_clusters_i
+        || reserved_i > total_clusters_i {
+        return (.None, GEO_BAD_TOTALS)
+    }
+    let total_clusters = total_clusters_i.to_u64()
+    let sectors_per_cluster = (bpc / bps).to_u64()
+    // NumberSectors must agree with TotalClusters to within one cluster
+    // (the volume may end mid-cluster; it may not disagree wildly).
+    match mul_checked(total_clusters, sectors_per_cluster) {
+        .Some(expect) => {
+            let got = sectors.to_u64()
+            if got < expect || got >= expect + sectors_per_cluster {
+                return (.None, GEO_BAD_TOTALS)
+            }
+        }
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    if mft_valid_i <= 0 || mft_start_i < 0 || mft_start_i >= total_clusters_i
+        || mft2_start_i < 0 || mft2_start_i >= total_clusters_i
+        || zone_start_i < 0 || zone_end_i < zone_start_i
+        || zone_end_i > total_clusters_i {
+        return (.None, GEO_BAD_MFT)
+    }
+    let volume_bytes = match mul_checked(total_clusters, bpc.to_u64()) {
+        .Some(v) => v
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    let mft_valid = mft_valid_i.to_u64()
+    if mft_valid > volume_bytes {
+        return (.None, GEO_BAD_MFT)
+    }
+    let free_bytes = match mul_checked(free_clusters_i.to_u64(), bpc.to_u64()) {
+        .Some(v) => v
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    let mft_offset = match mul_checked(mft_start_i.to_u64(), bpc.to_u64()) {
+        .Some(v) => v
+        .None => return (.None, GEO_OVERFLOW)
+    }
+    let geo = VolumeGeometry {
+        volume_serial: serial,
+        number_sectors: sectors.to_u64(),
+        total_clusters,
+        free_clusters: free_clusters_i.to_u64(),
+        total_reserved: reserved_i.to_u64(),
+        bytes_per_sector: bps,
+        bytes_per_cluster: bpc,
+        bytes_per_file_record: bpfr,
+        clusters_per_file_record: cpfr,
+        mft_valid_data_length: mft_valid,
+        mft_start_lcn: mft_start_i.to_u64(),
+        mft2_start_lcn: mft2_start_i.to_u64(),
+        mft_zone_start: zone_start_i.to_u64(),
+        mft_zone_end: zone_end_i.to_u64(),
+        volume_bytes,
+        free_bytes,
+        sectors_per_cluster,
+        mft_byte_offset: mft_offset,
+        mft_record_count: mft_valid / bpfr.to_u64(),
+    }
+    (.Some(geo), GEO_OK)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 sequence skeleton. Typed, not runtime-proven. Caller (helper) has
+// already opened \\?\Volume{<guid>} GENERIC_READ share R|W, no trailing
+// backslash, never lock/dismount (docs/MFT_HELPER.md §5 step 2).
+// Returns (geometry, win32_error): on IOCTL failure geometry is .None and
+// the error is the raw GetLastError captured immediately; on parse
+// rejection the error is 0 and the GEO_* reason is folded into the
+// caller's stage-3 report via parse_volume_data directly if needed.
+// ---------------------------------------------------------------------------
+
+pub fn query_volume_geometry(h: WinHandle) -> (Option<VolumeGeometry>, u32) needs { Kernel32 } {
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < VOLUME_DATA_BYTES {
+        buf.push(0u8)
+        i = i + 1
+    }
+    let returned: u32 = 0
+    let ok = Kernel32.device_io_control_bytes(
+        h,
+        FSCTL_GET_NTFS_VOLUME_DATA,
+        .None,
+        0u32,
+        mut buf,
+        VOLUME_DATA_BYTES.to_u32(),
+        mut returned,
+        .None,
+    )
+    if ok == 0 {
+        return (.None, Kernel32.get_last_error())
+    }
+    let parsed = parse_volume_data(buf, returned.to_u64())
+    match parsed.0 {
+        .Some(g) => (.Some(g), 0u32)
+        .None => (.None, 0u32)
+    }
+}
+
+pub fn utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+// CI smoke contract (same as other FFI spikes): tick=<n> proves the
+// kernel32 link on the Windows runner before any volume is touched.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Kernel32 } {
+        let tick = Kernel32.get_tick_count64()
+        std.sys.Stdio.write_out("tick=$tick volume-geometry spike\n")?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests — pure logic only, runnable on Linux. Synthetic buffers built by
+// explicit LE packing, mirroring what the kernel writes.
+// ---------------------------------------------------------------------------
+
+pub fn put_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn put_i64_le(mut buf: Vec<u8>, off: u64, v: i64) {
+    let bits = v.to_u64()
+    let i: u64 = 0
+    while i < 8 {
+        buf[off + i] = ((bits >> (i * 8)) & 0xFFu64).to_u8()
+        i = i + 1
+    }
+}
+
+// A plausible 256 GB-class volume: 512 B sectors, 4 KiB clusters,
+// 1 KiB records — the shape of Zefi's N4200 SSD (exact values synthetic).
+pub fn fixture_typical() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < VOLUME_DATA_BYTES {
+        buf.push(0u8)
+        i = i + 1
+    }
+    put_i64_le(mut buf, 0, 0x1234_5678_9ABC_DEF0i64)
+    put_i64_le(mut buf, 8, 500_118_192) // sectors
+    put_i64_le(mut buf, 16, 62_514_774) // total clusters (sectors/8)
+    put_i64_le(mut buf, 24, 10_000_000) // free clusters
+    put_i64_le(mut buf, 32, 1_000) // reserved
+    put_u32_le(mut buf, 40, 512u32)
+    put_u32_le(mut buf, 44, 4096u32)
+    put_u32_le(mut buf, 48, 1024u32)
+    put_u32_le(mut buf, 52, 0u32) // cluster > record: 0 is legitimate
+    put_i64_le(mut buf, 56, 268_435_456) // $MFT valid data: 256 MiB
+    put_i64_le(mut buf, 64, 786_432) // MftStartLcn
+    put_i64_le(mut buf, 72, 2) // Mft2StartLcn
+    put_i64_le(mut buf, 80, 786_432) // zone start
+    put_i64_le(mut buf, 88, 8_589_934) // zone end
+    buf
+}
+
+test "typical volume parses with derived geometry" {
+    let parsed = parse_volume_data(fixture_typical(), 96)
+    assert parsed.1 == GEO_OK
+    match parsed.0 {
+        .Some(g) => {
+            assert g.bytes_per_sector == 512u32
+            assert g.bytes_per_cluster == 4096u32
+            assert g.bytes_per_file_record == 1024u32
+            assert g.sectors_per_cluster == 8
+            assert g.volume_bytes == 62_514_774 * 4096
+            assert g.free_bytes == 10_000_000 * 4096
+            assert g.mft_byte_offset == 786_432 * 4096
+            assert g.mft_record_count == 262_144
+            assert g.volume_serial == 0x1234_5678_9ABC_DEF0i64
+        }
+        .None => assert false
+    }
+}
+
+test "4Kn volume: 4096 sector/cluster/record" {
+    let buf = fixture_typical()
+    put_i64_le(mut buf, 8, 62_514_774) // sectors now 4 KiB
+    put_u32_le(mut buf, 40, 4096u32)
+    put_u32_le(mut buf, 48, 4096u32)
+    put_u32_le(mut buf, 52, 1u32) // record == cluster: exactly 1
+    let parsed = parse_volume_data(buf, 96)
+    assert parsed.1 == GEO_OK
+    match parsed.0 {
+        .Some(g) => {
+            assert g.sectors_per_cluster == 1
+            assert g.mft_record_count == 65_536
+        }
+        .None => assert false
+    }
+}
+
+test "short buffer and wrong bytes_returned rejected" {
+    assert parse_volume_data(fixture_typical(), 95).1 == GEO_SHORT_BUFFER
+    assert parse_volume_data(fixture_typical(), 0).1 == GEO_SHORT_BUFFER
+    assert parse_volume_data([0u8, 1u8, 2u8], 96).1 == GEO_SHORT_BUFFER
+    assert parse_volume_data([], 96).1 == GEO_SHORT_BUFFER
+}
+
+test "bad sector/cluster/record rejected" {
+    let buf = fixture_typical()
+    put_u32_le(mut buf, 40, 1024u32)
+    assert parse_volume_data(buf, 96).1 == GEO_BAD_SECTOR
+
+    let buf2 = fixture_typical()
+    put_u32_le(mut buf2, 44, 3000u32) // not power of two
+    assert parse_volume_data(buf2, 96).1 == GEO_BAD_CLUSTER
+
+    let buf3 = fixture_typical()
+    put_u32_le(mut buf3, 44, 4_194_304u32) // 4 MiB > NTFS max cluster
+    assert parse_volume_data(buf3, 96).1 == GEO_BAD_CLUSTER
+
+    let buf4 = fixture_typical()
+    put_u32_le(mut buf4, 48, 2048u32)
+    assert parse_volume_data(buf4, 96).1 == GEO_BAD_RECORD
+
+    // Whole-cluster record with contradicting ClustersPerFileRecordSegment.
+    let buf5 = fixture_typical()
+    put_u32_le(mut buf5, 44, 1024u32) // cluster == record
+    put_i64_le(mut buf5, 8, 125_029_548) // sectors = clusters * 2
+    put_u32_le(mut buf5, 52, 7u32)
+    assert parse_volume_data(buf5, 96).1 == GEO_BAD_RECORD
+}
+
+test "inconsistent totals rejected" {
+    let buf = fixture_typical()
+    put_i64_le(mut buf, 24, 62_514_775) // free > total
+    assert parse_volume_data(buf, 96).1 == GEO_BAD_TOTALS
+
+    let buf2 = fixture_typical()
+    put_i64_le(mut buf2, 8, 999) // sectors disagree with clusters
+    assert parse_volume_data(buf2, 96).1 == GEO_BAD_TOTALS
+
+    let buf3 = fixture_typical()
+    put_i64_le(mut buf3, 16, -5)
+    assert parse_volume_data(buf3, 96).1 == GEO_BAD_TOTALS
+
+    let buf4 = fixture_typical()
+    put_i64_le(mut buf4, 32, -1)
+    assert parse_volume_data(buf4, 96).1 == GEO_BAD_TOTALS
+}
+
+test "mft fields outside volume rejected" {
+    let buf = fixture_typical()
+    put_i64_le(mut buf, 64, 62_514_774) // start == total: outside
+    assert parse_volume_data(buf, 96).1 == GEO_BAD_MFT
+
+    let buf2 = fixture_typical()
+    put_i64_le(mut buf2, 56, 0)
+    assert parse_volume_data(buf2, 96).1 == GEO_BAD_MFT
+
+    let buf3 = fixture_typical()
+    put_i64_le(mut buf3, 88, 62_514_775) // zone end past volume
+    assert parse_volume_data(buf3, 96).1 == GEO_BAD_MFT
+
+    let buf4 = fixture_typical()
+    put_i64_le(mut buf4, 56, 999_999_999_999) // $MFT bigger than volume
+    assert parse_volume_data(buf4, 96).1 == GEO_BAD_MFT
+}
+
+test "overflow in derived math rejected, never wrapped" {
+    assert mul_checked(0xFFFF_FFFF_FFFF_FFFFu64, 2) == .None
+    assert mul_checked(0, 0xFFFF_FFFF_FFFF_FFFFu64) == .Some(0)
+    assert mul_checked(4096, 1024) == .Some(4_194_304)
+    // Absurd cluster count: sectors cross-check overflows first.
+    let buf = fixture_typical()
+    put_i64_le(mut buf, 16, 0x3FFF_FFFF_FFFF_FFFFi64)
+    put_i64_le(mut buf, 8, 0x3FFF_FFFF_FFFF_FFFFi64)
+    put_i64_le(mut buf, 24, 0)
+    put_i64_le(mut buf, 32, 0)
+    let reason = parse_volume_data(buf, 96).1
+    assert reason == GEO_OVERFLOW || reason == GEO_BAD_TOTALS
+}
+
+test "all-zero buffer rejected (non-NTFS shape)" {
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < VOLUME_DATA_BYTES {
+        buf.push(0u8)
+        i = i + 1
+    }
+    assert parse_volume_data(buf, 96).1 == GEO_BAD_SECTOR
+}
+
+test "fsctl constant and sizes" {
+    assert FSCTL_GET_NTFS_VOLUME_DATA == 0x0009_0064u32
+    assert VOLUME_DATA_BYTES == 96
+    assert is_power_of_two(4096)
+    assert !is_power_of_two(3000)
+    assert !is_power_of_two(0)
+}

@@ -1,0 +1,569 @@
+namespace mftblood
+
+// FaislaDisk Sprint 6 Lane 1 — NTFS $MFT FILE-record parser, Blood port of
+// src/mft/mft_parser.py (Python reference = executable spec).
+// Pure byte-offset parsing, bounds-checked, never panics on untrusted input:
+// corrupt/truncated/deleted/BAAD records return a skip code + are counted.
+// Allocated counted once per record (hardlink-safe), only lowest-VCN=0
+// $DATA/$INDEX_ALLOCATION extents; resident = 0. Reparse = leaf + tag.
+
+pub const SKIP_NONE: u32 = 0u32
+pub const SKIP_EMPTY: u32 = 1u32
+pub const SKIP_BAD_SIG: u32 = 2u32
+pub const SKIP_TRUNCATED: u32 = 3u32
+pub const SKIP_FIXUP: u32 = 4u32
+pub const SKIP_NOT_IN_USE: u32 = 5u32
+pub const SKIP_CORRUPT: u32 = 6u32
+
+pub const AT_ATTR_LIST: u32 = 0x20u32
+pub const AT_FILE_NAME: u32 = 0x30u32
+pub const AT_DATA: u32 = 0x80u32
+pub const AT_INDEX_ALLOC: u32 = 0xA0u32
+pub const AT_REPARSE: u32 = 0xC0u32
+pub const AT_END: u32 = 0xFFFF_FFFFu32
+pub const NS_DOS: u32 = 2u32
+
+pub struct MftName {
+    pub name_utf16: Vec<u16>
+    pub parent_record: u64
+    pub ns: u32
+    pub dos_flags: u32
+    pub reparse_tag: u32
+}
+
+pub struct MftStream {
+    pub attr_type: u32
+    pub name_utf16: Vec<u16>
+    pub resident: bool
+    pub allocated: u64
+    pub real: u64
+    pub lowest_vcn: u64
+    pub flags: u32
+    pub run_count: u64
+    pub sparse_runs: u64
+}
+
+pub struct MftRecord {
+    pub ok: bool
+    pub skip: u32
+    pub record_number: u64
+    pub sequence: u32
+    pub link_count: u32
+    pub is_directory: bool
+    pub is_extension: bool
+    pub base_record: u64
+    pub has_attr_list: bool
+    pub names: Vec<MftName>
+    pub streams: Vec<MftStream>
+    pub reparse_tag: u32
+    pub total_allocated: u64
+    pub total_logical: u64
+    pub diagnostics: u64
+}
+
+fn empty_record(skip: u32) -> MftRecord {
+    MftRecord {
+        ok: false, skip: skip, record_number: 0, sequence: 0, link_count: 0,
+        is_directory: false, is_extension: false, base_record: 0,
+        has_attr_list: false, names: [], streams: [], reparse_tag: 0u32,
+        total_allocated: 0, total_logical: 0, diagnostics: 0,
+    }
+}
+
+fn rd_u16(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() | (buf[off + 1].to_u32() << 8u32)
+}
+fn rd_u32(buf: [u8], off: u64) -> u32 {
+    rd_u16(buf, off) | (rd_u16(buf, off + 2) << 16u32)
+}
+fn rd_u64(buf: [u8], off: u64) -> u64 {
+    rd_u32(buf, off).to_u64() | (rd_u32(buf, off + 4).to_u64() << 32u64)
+}
+fn utf16_at(buf: [u8], off: u64, units: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < units {
+        out.push(buf[off + i * 2].to_u16() | (buf[off + i * 2 + 1].to_u16() << 8u16))
+        i = i + 1
+    }
+    out
+}
+fn names_equal(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Runlist decode: returns (runs, sparse_runs, ok). Signed LCN deltas,
+// sparse hole = offset size 0. Malformed => ok=false, never panic.
+pub fn decode_runlist(data: [u8]) -> (u64, u64, bool) {
+    let pos: u64 = 0
+    let lcn: i64 = 0
+    let runs: u64 = 0
+    let sparse: u64 = 0
+    while true {
+        if pos >= data.len() { return (runs, sparse, false) }
+        let header = data[pos].to_u64()
+        pos = pos + 1
+        if header == 0 { return (runs, sparse, true) }
+        let len_size = header & 0xFu64
+        let off_size = (header >> 4u64) & 0xFu64
+        if len_size == 0 || len_size > 8 || off_size > 8 {
+            return (runs, sparse, false)
+        }
+        if pos + len_size + off_size > data.len() { return (runs, sparse, false) }
+        let length: u64 = 0
+        let i: u64 = 0
+        while i < len_size {
+            length = length | (data[pos + i].to_u64() << (i * 8))
+            i = i + 1
+        }
+        pos = pos + len_size
+        if length == 0 { return (runs, sparse, false) }
+        if off_size == 0 {
+            sparse = sparse + 1
+        } else {
+            let delta: i64 = 0
+            let j: u64 = 0
+            while j < off_size {
+                delta = delta | (data[pos + j].to_i64() << (j * 8).to_i64())
+                j = j + 1
+            }
+            // sign-extend from off_size bytes
+            if data[pos + off_size - 1] & 0x80u8 != 0u8 {
+                delta = delta - (1i64 << (off_size * 8).to_i64())
+            }
+            pos = pos + off_size
+            lcn = lcn + delta
+            if lcn < 0 { return (runs, sparse, false) }
+        }
+        runs = runs + 1
+    }
+    (runs, sparse, false)
+}
+
+// Apply fixup in place on a mutable copy. Returns skip code (0 = ok).
+fn apply_fixup(mut buf: Vec<u8>, sector: u64) -> u32 {
+    if sector == 0 || sector & (sector - 1) != 0 { return SKIP_CORRUPT }
+    if buf.len() < sector || buf.len() % sector != 0 { return SKIP_TRUNCATED }
+    let usa_off = rd_u16(buf, 4).to_u64()
+    let usa_count = rd_u16(buf, 6).to_u64()
+    if usa_count != buf.len() / sector + 1 { return SKIP_FIXUP }
+    if usa_off + usa_count * 2 > buf.len() { return SKIP_FIXUP }
+    let usn = rd_u16(buf, usa_off)
+    let i: u64 = 0
+    while i + 1 < usa_count {
+        let tail = (i + 1) * sector - 2
+        if rd_u16(buf, tail) != usn { return SKIP_FIXUP }
+        let orig = rd_u16(buf, usa_off + 2 + i * 2)
+        buf[tail] = (orig & 0xFFu32).to_u8()
+        buf[tail + 1] = ((orig >> 8u32) & 0xFFu32).to_u8()
+        i = i + 1
+    }
+    SKIP_NONE
+}
+
+pub fn parse_record(raw: [u8], sector: u64) -> MftRecord {
+    let all_zero = true
+    let z: u64 = 0
+    while z < raw.len() {
+        if raw[z] != 0u8 { all_zero = false }
+        z = z + 1
+    }
+    if raw.len() == 0 || all_zero { return empty_record(SKIP_EMPTY) }
+    if raw.len() < 48 { return empty_record(SKIP_TRUNCATED) }
+    // "FILE"
+    if raw[0] != 0x46u8 || raw[1] != 0x49u8 || raw[2] != 0x4Cu8 || raw[3] != 0x45u8 {
+        return empty_record(SKIP_BAD_SIG)
+    }
+    if sector == 0 || raw.len() < sector || raw.len() % sector != 0 {
+        return empty_record(SKIP_TRUNCATED)
+    }
+    let buf: Vec<u8> = []
+    let c: u64 = 0
+    while c < raw.len() { buf.push(raw[c]); c = c + 1 }
+    let fix = apply_fixup(mut buf, sector)
+    if fix != SKIP_NONE { return empty_record(fix) }
+
+    let rec = empty_record(SKIP_NONE)
+    rec.ok = true
+    rec.sequence = rd_u16(buf, 16)
+    rec.link_count = rd_u16(buf, 18)
+    let attrs_off = rd_u16(buf, 20).to_u64()
+    let flags = rd_u16(buf, 22)
+    rec.is_directory = flags & 2u32 != 0u32
+    let bytes_used = rd_u32(buf, 24).to_u64()
+    let base_ref = rd_u64(buf, 32)
+    rec.base_record = base_ref & 0x0000_FFFF_FFFF_FFFFu64
+    rec.is_extension = base_ref != 0
+    rec.record_number = rd_u32(buf, 44).to_u64()
+    if flags & 1u32 == 0u32 { return empty_record(SKIP_NOT_IN_USE) }
+
+    let limit = if bytes_used > 0 && bytes_used <= buf.len() {
+        bytes_used
+    } else {
+        buf.len()
+    }
+    if attrs_off < 40 || attrs_off >= limit { return empty_record(SKIP_CORRUPT) }
+
+    // (type,name) extents already counted for allocated: parallel vecs
+    let seen_types: Vec<u32> = []
+    let seen_names: Vec<Vec<u16>> = []
+    let pos = attrs_off
+    while pos + 8 <= limit {
+        let atype = rd_u32(buf, pos)
+        if atype == AT_END { break }
+        let alen = rd_u32(buf, pos + 4).to_u64()
+        if alen < 16 || alen % 8 != 0 || pos + alen > limit {
+            rec.diagnostics = rec.diagnostics + 1
+            break
+        }
+        parse_attr(mut rec, buf, pos, atype, alen, mut seen_types, mut seen_names)
+        pos = pos + alen
+    }
+    // totals
+    let s: u64 = 0
+    while s < rec.streams.len() {
+        let st = rec.streams[s]
+        if !st.resident && st.lowest_vcn == 0
+            && (st.attr_type == AT_DATA || st.attr_type == AT_INDEX_ALLOC) {
+            // counted only if first extent (seen list contains it once;
+            // duplicates were flagged and excluded via allocated=0 marker
+            // is not used — instead check no earlier identical stream)
+            let dup = false
+            let q: u64 = 0
+            while q < s {
+                let o = rec.streams[q]
+                if o.attr_type == st.attr_type && o.lowest_vcn == 0 && !o.resident
+                    && names_equal(o.name_utf16, st.name_utf16) {
+                    dup = true
+                }
+                q = q + 1
+            }
+            if !dup { rec.total_allocated = rec.total_allocated + st.allocated }
+        }
+        s = s + 1
+    }
+    let t: u64 = 0
+    while t < rec.streams.len() {
+        let st = rec.streams[t]
+        if st.attr_type == AT_DATA && st.name_utf16.len() == 0 && st.lowest_vcn == 0 {
+            rec.total_logical = st.real
+            break
+        }
+        t = t + 1
+    }
+    if rec.reparse_tag == 0u32 {
+        let n: u64 = 0
+        while n < rec.names.len() {
+            let nm = rec.names[n]
+            if nm.dos_flags & 0x400u32 != 0u32 && nm.reparse_tag != 0u32 {
+                rec.reparse_tag = nm.reparse_tag
+                break
+            }
+            n = n + 1
+        }
+    }
+    rec
+}
+
+fn parse_attr(
+    mut rec: MftRecord,
+    buf: [u8],
+    pos: u64,
+    atype: u32,
+    alen: u64,
+    mut seen_types: Vec<u32>,
+    mut seen_names: Vec<Vec<u16>>,
+) {
+    let non_res = buf[pos + 8] != 0u8
+    let name_len = buf[pos + 9].to_u64()
+    let name_off = rd_u16(buf, pos + 10).to_u64()
+    let aflags = rd_u16(buf, pos + 12)
+    let aname: Vec<u16> = []
+    if name_len > 0 {
+        if name_off + name_len * 2 > alen {
+            rec.diagnostics = rec.diagnostics + 1
+            return
+        }
+        aname = utf16_at(buf, pos + name_off, name_len)
+    }
+    if atype == AT_ATTR_LIST {
+        rec.has_attr_list = true
+        return
+    }
+    if !non_res {
+        if alen < 24 { rec.diagnostics = rec.diagnostics + 1; return }
+        let vlen = rd_u32(buf, pos + 16).to_u64()
+        let voff = rd_u16(buf, pos + 20).to_u64()
+        if voff + vlen > alen { rec.diagnostics = rec.diagnostics + 1; return }
+        let v = pos + voff
+        if atype == AT_FILE_NAME {
+            if vlen < 66 { rec.diagnostics = rec.diagnostics + 1; return }
+            let units = buf[v + 64].to_u64()
+            let avail = (vlen - 66) / 2
+            let take = if units < avail { units } else { avail }
+            rec.names.push(MftName {
+                name_utf16: utf16_at(buf, v + 66, take),
+                parent_record: rd_u64(buf, v) & 0x0000_FFFF_FFFF_FFFFu64,
+                ns: buf[v + 65].to_u32(),
+                dos_flags: rd_u32(buf, v + 56),
+                reparse_tag: rd_u32(buf, v + 60),
+            })
+        } else if atype == AT_REPARSE {
+            if vlen >= 4 { rec.reparse_tag = rd_u32(buf, v) }
+            else { rec.diagnostics = rec.diagnostics + 1 }
+        } else if atype == AT_DATA || atype == AT_INDEX_ALLOC {
+            rec.streams.push(MftStream {
+                attr_type: atype, name_utf16: aname, resident: true,
+                allocated: 0, real: vlen, lowest_vcn: 0, flags: aflags,
+                run_count: 0, sparse_runs: 0,
+            })
+        }
+        return
+    }
+    // non-resident
+    if alen < 64 { rec.diagnostics = rec.diagnostics + 1; return }
+    let lowest = rd_u64(buf, pos + 16)
+    let run_off = rd_u16(buf, pos + 32).to_u64()
+    if run_off >= alen { rec.diagnostics = rec.diagnostics + 1; return }
+    let rl: Vec<u8> = []
+    let i: u64 = 0
+    while pos + run_off + i < pos + alen {
+        rl.push(buf[pos + run_off + i])
+        i = i + 1
+    }
+    let (runs, sparse, rok) = decode_runlist(rl)
+    if !rok { rec.diagnostics = rec.diagnostics + 1 }
+    if atype == AT_DATA || atype == AT_INDEX_ALLOC {
+        if lowest == 0 {
+            let dup = false
+            let q: u64 = 0
+            while q < seen_types.len() {
+                if seen_types[q] == atype && names_equal(seen_names[q], aname) {
+                    dup = true
+                }
+                q = q + 1
+            }
+            if dup { rec.diagnostics = rec.diagnostics + 1 }
+            seen_types.push(atype)
+            seen_names.push(aname.clone())
+        }
+        rec.streams.push(MftStream {
+            attr_type: atype, name_utf16: aname, resident: false,
+            allocated: rd_u64(buf, pos + 40), real: rd_u64(buf, pos + 48),
+            lowest_vcn: lowest, flags: aflags,
+            run_count: runs, sparse_runs: sparse,
+        })
+    }
+}
+
+// Canonical names: drop DOS alias when Win32/POSIX name exists same parent.
+pub fn canonical_name_count(rec: MftRecord) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < rec.names.len() {
+        let n = rec.names[i]
+        let drop = false
+        if n.ns == NS_DOS {
+            let j: u64 = 0
+            while j < rec.names.len() {
+                let o = rec.names[j]
+                if o.ns != NS_DOS && o.parent_record == n.parent_record {
+                    drop = true
+                }
+                j = j + 1
+            }
+        }
+        if !drop { count = count + 1 }
+        i = i + 1
+    }
+    count
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    try { std.sys.Stdio.write_out("mft-blood parser spike\n")? } catch { std.sys.IoError { .. } => () }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic record builder (tests + fuzz seeds)
+// ---------------------------------------------------------------------------
+fn put_u16(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+}
+fn put_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    put_u16(mut b, off, v & 0xFFFFu32)
+    put_u16(mut b, off + 2, (v >> 16u32) & 0xFFFFu32)
+}
+fn put_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    put_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    put_u32(mut b, off + 4, (v >> 32u64).to_u32())
+}
+fn align8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+fn resident_attr(atype: u32, value: [u8]) -> Vec<u8> {
+    let total = align8(24 + value.len())
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < total { b.push(0u8); i = i + 1 }
+    put_u32(mut b, 0, atype)
+    put_u32(mut b, 4, total.to_u32())
+    put_u32(mut b, 16, value.len().to_u32())
+    put_u16(mut b, 20, 24u32)
+    let j: u64 = 0
+    while j < value.len() { b[24 + j] = value[j]; j = j + 1 }
+    b
+}
+
+fn filename_value(parent: u64, ns: u32, name: [u16], dos: u32, tag: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < 66 + name.len() * 2 { b.push(0u8); i = i + 1 }
+    put_u64(mut b, 0, parent)
+    put_u32(mut b, 56, dos)
+    put_u32(mut b, 60, tag)
+    b[64] = name.len().to_u8()
+    b[65] = ns.to_u8()
+    let j: u64 = 0
+    while j < name.len() {
+        put_u16(mut b, 66 + j * 2, name[j].to_u32())
+        j = j + 1
+    }
+    b
+}
+
+fn nonres_data(allocated: u64, real: u64, runlist: [u8]) -> Vec<u8> {
+    let total = align8(64 + runlist.len())
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < total { b.push(0u8); i = i + 1 }
+    put_u32(mut b, 0, AT_DATA)
+    put_u32(mut b, 4, total.to_u32())
+    b[8] = 1u8
+    put_u16(mut b, 32, 64u32)
+    put_u64(mut b, 40, allocated)
+    put_u64(mut b, 48, real)
+    let j: u64 = 0
+    while j < runlist.len() { b[64 + j] = runlist[j]; j = j + 1 }
+    b
+}
+
+// 1024-byte record, sector 512, USA at 48, attrs at 56, fixup applied.
+fn make_record(flags: u32, link_count: u32, attrs: [Vec<u8>]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < 1024 { b.push(0u8); i = i + 1 }
+    b[0] = 0x46u8; b[1] = 0x49u8; b[2] = 0x4Cu8; b[3] = 0x45u8
+    put_u16(mut b, 4, 48u32)
+    put_u16(mut b, 6, 3u32)
+    put_u16(mut b, 16, 1u32)
+    put_u16(mut b, 18, link_count)
+    put_u16(mut b, 20, 56u32)
+    put_u16(mut b, 22, flags)
+    put_u32(mut b, 44, 42u32)
+    let pos: u64 = 56
+    let a: u64 = 0
+    while a < attrs.len() {
+        let j: u64 = 0
+        while j < attrs[a].len() { b[pos + j] = attrs[a][j]; j = j + 1 }
+        pos = pos + attrs[a].len()
+        a = a + 1
+    }
+    put_u32(mut b, pos, AT_END)
+    put_u32(mut b, 24, (pos + 8).to_u32())
+    // fixup: save tails, write USN
+    put_u16(mut b, 48, 0x1234u32)
+    put_u16(mut b, 50, rd_u16(b, 510))
+    put_u16(mut b, 52, rd_u16(b, 1022))
+    put_u16(mut b, 510, 0x1234u32)
+    put_u16(mut b, 1022, 0x1234u32)
+    b
+}
+
+test "normal non-resident file" {
+    let name = resident_attr(AT_FILE_NAME,
+        filename_value(5, 1u32, [0x61u16, 0x2Eu16, 0x74u16, 0x78u16, 0x74u16], 0x20u32, 0u32))
+    // runlist: len 2 clusters at LCN 100 -> header 0x21, len 02, delta 100
+    let data = nonres_data(8192, 5000, [0x11u8, 0x02u8, 100u8, 0u8])
+    let rec = parse_record(make_record(1u32, 1u32, [name, data]), 512)
+    assert rec.ok
+    assert rec.record_number == 42
+    assert rec.total_allocated == 8192
+    assert rec.total_logical == 5000
+    assert rec.names.len() == 1
+    assert rec.streams[0].run_count == 1
+}
+
+test "resident file allocated zero" {
+    let data = resident_attr(AT_DATA, [1u8, 2u8, 3u8])
+    let rec = parse_record(make_record(1u32, 1u32, [data]), 512)
+    assert rec.ok
+    assert rec.total_allocated == 0
+    assert rec.total_logical == 3
+}
+
+test "hardlink counted once, DOS alias dropped" {
+    let n1 = resident_attr(AT_FILE_NAME,
+        filename_value(5, 1u32, [0x6Cu16, 0x6Fu16, 0x6Eu16, 0x67u16], 0u32, 0u32))
+    let n2 = resident_attr(AT_FILE_NAME,
+        filename_value(5, 2u32, [0x4Cu16, 0x4Fu16, 0x4Eu16, 0x47u16], 0u32, 0u32))
+    let data = nonres_data(16384, 16000, [0x11u8, 0x04u8, 50u8, 0u8])
+    let rec = parse_record(make_record(1u32, 2u32, [n1, n2, data]), 512)
+    assert rec.ok
+    assert rec.link_count == 2
+    assert rec.total_allocated == 16384
+    assert canonical_name_count(rec) == 1
+}
+
+test "sparse runlist and negative delta" {
+    // sparse 10 clusters (0x01 0x0A), then 2 clusters delta -30 (0x21 02 E2), end
+    let (runs, sparse, ok) = decode_runlist(
+        [0x11u8, 4u8, 100u8, 0x01u8, 10u8, 0x11u8, 2u8, 0xE2u8, 0u8])
+    assert ok
+    assert runs == 3
+    assert sparse == 1
+    let (_r, _s, bad) = decode_runlist([0x11u8, 2u8])
+    assert !bad
+}
+
+test "reparse symlink leaf tag" {
+    let name = resident_attr(AT_FILE_NAME,
+        filename_value(5, 1u32, [0x6Cu16], 0x400u32, 0xA000_000Cu32))
+    let tagv: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 { tagv.push(0u8); i = i + 1 }
+    put_u32(mut tagv, 0, 0xA000_000Cu32)
+    let rp = resident_attr(AT_REPARSE, tagv)
+    let rec = parse_record(make_record(1u32, 1u32, [name, rp]), 512)
+    assert rec.ok
+    assert rec.reparse_tag == 0xA000_000Cu32
+}
+
+test "skip reasons: empty baad deleted fixup truncated" {
+    let zero: Vec<u8> = []
+    let i: u64 = 0
+    while i < 1024 { zero.push(0u8); i = i + 1 }
+    assert parse_record(zero, 512).skip == SKIP_EMPTY
+    let baad = make_record(1u32, 1u32, [])
+    baad[0] = 0x42u8; baad[1] = 0x41u8; baad[2] = 0x41u8; baad[3] = 0x44u8
+    assert parse_record(baad, 512).skip == SKIP_BAD_SIG
+    assert parse_record(make_record(0u32, 1u32, []), 512).skip == SKIP_NOT_IN_USE
+    let badfix = make_record(1u32, 1u32, [])
+    put_u16(mut badfix, 510, 0x9999u32)
+    assert parse_record(badfix, 512).skip == SKIP_FIXUP
+    assert parse_record([0x46u8, 0x49u8], 512).skip == SKIP_TRUNCATED
+}
+
+test "directory and attr list flags" {
+    let al = resident_attr(AT_ATTR_LIST, [0u8, 0u8, 0u8, 0u8])
+    let rec = parse_record(make_record(3u32, 1u32, [al]), 512)
+    assert rec.ok
+    assert rec.is_directory
+    assert rec.has_attr_list
+}

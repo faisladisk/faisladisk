@@ -8,18 +8,18 @@ written in [Blood](https://blood-lang.org/) (Anomaly's early pre-alpha systems
 language) and engineered to be **fast on low-spec PCs**, with honest, published
 benchmarks.
 
-> **Status: pre-alpha, Sprint 5 (Windows-only FFI build path).**
+> **Status: pre-alpha, Sprint 6 (MFT fast scan + parity gate).**
 > The Windows exe is proven: GitHub Actions builds it (`windows-2022`,
 > Blood 0.0.25 pinned, `BLOOD_CPU=x86-64`) and it runs on a Pentium N4200
-> with no AVX2 crash. Parallel walk + progress + `doctor`/`bench` are live.
-> Clean N4200 bench receipt (29 Dec): `bench D:\Downloads`, 5 runs,
-> **median 20.839 s, 33,229 items, 1,594 items/s** (cold run 21.715 s) —
+> with no AVX2 crash. Parallel walk + progress + `doctor`/`bench` are live,
+> and Windows FFI directory enumeration is live in the same package
+> (compile-time guard + Linux stub). N4200 receipt (29 Dec):
+> `bench D:\Downloads`, 5 runs, **median 2.327 s, 33,216 items,
+> 14,274 items/s** — ~9× the Sprint 4 baseline (20.839 s / 1,594 items/s),
 > walk mode, warm-cache median, not a benchmark claim. Allocated size is
-> wired end-to-end but still reported `unknown` on the Fs path: the FFI
-> enumeration parser is proven (10/10), yet Blood 0.0.25 has no
-> target-conditional FFI we have found, so kernel32 code cannot enter the
-> app package without breaking the Linux link. Sprint 5 proves a
-> Windows-only build path for it. No public
+> real on Windows: "Disk par asal jagah: 7.1 GiB (dir-enum-extd)".
+> Sprint 6 adds the admin `$MFT` fast scan and runs the parity gate
+> vs WizTree/WinDirStat. No public
 > download yet — CI artifacts only, and no speed claims until the parity
 > gate vs WizTree/WinDirStat passes. Anything may change without notice —
 > Blood itself has no backward compatibility before 1.0, and neither do we yet.
@@ -77,8 +77,8 @@ stdout stays pipe-clean; `NO_COLOR` respected.
 | Phase | Scope | Gate |
 |---|---|---|
 | 0 — Spikes ✅ | Pinned Blood toolchain, Windows CI build (`BLOOD_CPU=x86-64`, no AVX2), walking skeleton — all proven; first N4200 scan done | Blood feasible or pivot decision |
-| **1 — CLI walk scanner** (current, Sprint 5) | Parallel folder walk + progress + doctor/bench ✅ (bench median 20.839 s / 33,229 items / 1,594 items/s on N4200, caveats above); allocated dimension labelled `unknown` until Windows-only FFI build path lands; hardlink dedup, top/largest/types, CSV/JSON. Read-only | Totals within 0.1% of WinDirStat/WizTree non-admin |
-| 2 — MFT engine | Admin `$MFT` fast scan + automatic fallback, benchmark harness | Parity within 0.1%; within 2× WizTree on N4200, published incl. losses |
+| 1 — CLI walk scanner ✅ | Parallel walk + FFI enumeration + progress + doctor/bench (bench median 2.327 s / 33,216 items / 14,274 items/s on N4200, ~9× Sprint 4, caveats above); allocated live (`dir-enum-extd`); hardlink dedup, top/largest/types, CSV/JSON. Read-only | Totals within 0.1% of WinDirStat/WizTree non-admin |
+| **2 — MFT engine** (current, Sprint 6) | Admin `$MFT` fast scan + automatic fallback, parity gate vs WizTree/WinDirStat | Parity within 0.1%; within 2× WizTree on N4200, published incl. losses |
 | 3 — USN cache | Incremental rescan via USN Journal, instant reopen | Stale cache detected/rebuilt, never silently wrong |
 | 4 — GUI | Tree + treemap + inspector, verdicts, EN/Roman Urdu, dark/light | GUI = CLI results; usable at 1366×768 on Intel HD |
 | 5 — Cleanup Basket | Collect → review → Recycle Bin only, blocklist, audit log | Zero deletions without confirm; blocklist unbypassable |

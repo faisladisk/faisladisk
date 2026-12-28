@@ -1,0 +1,256 @@
+namespace search
+
+// FaislaDisk Sprint 6 spike: search glob filter over walk entries.
+// Pure logic only — no Fs, no FFI. Integration shape: copy as
+// app/search.blood (namespace faisladisk, search_ prefix), walker calls
+// search_consider() at the same choke point as collect_types
+// (walk_account_file / walk_account_enum_file), opt-in via a
+// SearchSpec in WalkState so scan/largest pay zero hot-path cost.
+//
+// Pattern semantics (docs/SEARCH.md):
+// - `*` any run (incl. empty), `?` exactly one char, everything else literal
+// - case-insensitive ASCII fold; non-ASCII compared byte-exact (Urdu names)
+// - no `/` or `\` in pattern  -> match against basename only
+// - pattern contains a separator -> match against full path, `\` == `/`
+// - no implicit wildcards: "iso" does NOT match "big.iso"; "*.iso" does,
+//   and a bare word with no wildcard is a substring search is NOT done —
+//   CLI layer wraps bare words as *word* (documented, tested here via
+//   search_normalize_pattern)
+
+pub struct SearchSpec {
+    pub pattern: str = ""
+    pub min_size: u64 = 0
+    pub older_than_days: i64 = -1
+    pub top_n: u64 = 100
+}
+
+pub struct SearchHit {
+    pub path: str
+    pub size: u64
+    pub allocated: u64 = 0
+    pub age_days: i64 = -1
+}
+
+pub struct SearchState {
+    pub matched: u64 = 0
+    pub matched_bytes: u64 = 0
+    pub hits: Vec<SearchHit> = []
+}
+
+fn fold_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+fn is_sep(b: u8) -> bool {
+    b == 47 || b == 92
+}
+
+// Iterative glob match with star backtracking, O(n*m) worst case but
+// no recursion and no allocation. Bytes, not chars: `?` matches one
+// byte — for multi-byte UTF-8 names `?` is documented as byte-wise in
+// v1 (docs/SEARCH.md limitation); `*` covers the common cases.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    let t = std.bytes.of_str(text)
+    let pn = p.len()
+    let tn = t.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: i64 = -1
+    let star_ti: u64 = 0
+    while ti < tn {
+        if pi < pn && p[pi] == 42 {
+            star_pi = pi.to_i64()
+            star_ti = ti
+            pi = pi + 1
+        } else if pi < pn && (p[pi] == 63 || fold_byte(p[pi]) == fold_byte(t[ti]) || (is_sep(p[pi]) && is_sep(t[ti]))) {
+            pi = pi + 1
+            ti = ti + 1
+        } else if star_pi >= 0 {
+            pi = (star_pi + 1).to_u64()
+            star_ti = star_ti + 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && p[pi] == 42 {
+        pi = pi + 1
+    }
+    pi == pn
+}
+
+pub fn search_basename(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let i = b.len()
+    while i > 0 {
+        if is_sep(b[i - 1]) {
+            return path[i..]
+        }
+        i = i - 1
+    }
+    path.clone()
+}
+
+pub fn search_has_sep(pattern: str) -> bool {
+    for b in std.bytes.of_str(pattern) {
+        if is_sep(b) {
+            return true
+        }
+    }
+    false
+}
+
+// CLI convenience: a bare word (no wildcard, no separator) becomes a
+// substring search. Anything with * ? or a separator is taken literally
+// as a glob. Empty pattern stays empty -> caller rejects with exit 2.
+pub fn search_normalize_pattern(raw: str) -> str {
+    if raw.len() == 0 {
+        return raw.clone()
+    }
+    for b in std.bytes.of_str(raw) {
+        if b == 42 || b == 63 || is_sep(b) {
+            return raw.clone()
+        }
+    }
+    "*$raw*"
+}
+
+pub fn search_path_matches(pattern: str, path: str) -> bool {
+    if search_has_sep(pattern) {
+        return glob_match(pattern, path)
+    }
+    glob_match(pattern, search_basename(path))
+}
+
+// One walk entry through the filter. age_days -1 (unknown) never
+// satisfies an older-than filter — unknown is not old.
+pub fn search_consider(mut st: SearchState, spec: SearchSpec, hit: SearchHit) {
+    if hit.size < spec.min_size {
+        return
+    }
+    if spec.older_than_days >= 0 && (hit.age_days < 0 || hit.age_days < spec.older_than_days) {
+        return
+    }
+    if !search_path_matches(spec.pattern, hit.path.clone()) {
+        return
+    }
+    st.matched = st.matched + 1
+    st.matched_bytes = st.matched_bytes + hit.size
+    // Bounded retention: keep top_n largest, sorted desc by size.
+    let cap = spec.top_n
+    if cap == 0 {
+        return
+    }
+    if st.hits.len() >= cap && hit.size <= st.hits[st.hits.len() - 1].size {
+        return
+    }
+    st.hits.push(hit.clone())
+    let i = st.hits.len() - 1
+    while i > 0 && st.hits[i].size > st.hits[i - 1].size {
+        let tmp = st.hits[i].clone()
+        st.hits[i] = st.hits[i - 1].clone()
+        st.hits[i - 1] = tmp
+        i = i - 1
+    }
+    while st.hits.len() > cap {
+        let _ = st.hits.pop() ?? SearchHit { path: "", size: 0 }
+    }
+}
+
+// Parallel merge: counts/bytes additive; hits re-ranked through the
+// same bounded retention so merge order cannot change the result set
+// except equal-size ties at the boundary (documented).
+pub fn search_merge(mut a: SearchState, b: SearchState, spec: SearchSpec) -> SearchState {
+    let out = SearchState { matched: a.matched + b.matched, matched_bytes: a.matched_bytes + b.matched_bytes, hits: [] }
+    for h in a.hits {
+        search_insert_hit(mut out, spec, h)
+    }
+    for h in b.hits {
+        search_insert_hit(mut out, spec, h)
+    }
+    out
+}
+
+fn search_insert_hit(mut st: SearchState, spec: SearchSpec, hit: SearchHit) {
+    let cap = spec.top_n
+    if cap == 0 {
+        return
+    }
+    if st.hits.len() >= cap && hit.size <= st.hits[st.hits.len() - 1].size {
+        return
+    }
+    st.hits.push(hit.clone())
+    let i = st.hits.len() - 1
+    while i > 0 && st.hits[i].size > st.hits[i - 1].size {
+        let tmp = st.hits[i].clone()
+        st.hits[i] = st.hits[i - 1].clone()
+        st.hits[i - 1] = tmp
+        i = i - 1
+    }
+    while st.hits.len() > cap {
+        let _ = st.hits.pop() ?? SearchHit { path: "", size: 0 }
+    }
+}
+
+test "glob basics" {
+    assert glob_match("*.iso", "big.iso")
+    assert glob_match("*.ISO", "big.iso")
+    assert !glob_match("*.iso", "big.isoo")
+    assert !glob_match("iso", "big.iso")
+    assert glob_match("*", "")
+    assert glob_match("a?c", "abc")
+    assert !glob_match("a?c", "ac")
+    assert glob_match("*node*modules*", "node_modules")
+    assert glob_match("*.tar.gz", "x.tar.gz")
+    assert !glob_match("*.tar.gz", "x.gz")
+}
+
+test "basename vs full path" {
+    assert search_path_matches("*.exe", "D:\\Downloads\\Setup.exe")
+    assert search_path_matches("*downloads*\\*.exe", "D:\\Downloads\\Setup.exe")
+    assert search_path_matches("*downloads*/*.exe", "D:\\Downloads\\Setup.exe")
+    assert !search_path_matches("*videos*\\*.exe", "D:\\Downloads\\Setup.exe")
+    assert search_basename("D:\\Downloads\\Setup.exe") == "Setup.exe"
+    assert search_basename("file.txt") == "file.txt"
+}
+
+test "normalize bare word" {
+    assert search_normalize_pattern("pycharm") == "*pycharm*"
+    assert search_normalize_pattern("*.iso") == "*.iso"
+    assert search_normalize_pattern("") == ""
+    assert search_path_matches(search_normalize_pattern("PyCharm"), "D:\\Downloads\\pycharm-setup.exe")
+}
+
+test "filter and bounded top" {
+    let spec = SearchSpec { pattern: "*.iso", min_size: 100, older_than_days: 30, top_n: 2 }
+    let st = SearchState {}
+    search_consider(mut st, spec.clone(), SearchHit { path: "a.iso", size: 500, age_days: 40 })
+    search_consider(mut st, spec.clone(), SearchHit { path: "b.iso", size: 50, age_days: 40 })
+    search_consider(mut st, spec.clone(), SearchHit { path: "c.iso", size: 900, age_days: 5 })
+    search_consider(mut st, spec.clone(), SearchHit { path: "d.iso", size: 700, age_days: -1 })
+    search_consider(mut st, spec.clone(), SearchHit { path: "e.iso", size: 600, age_days: 90 })
+    search_consider(mut st, spec.clone(), SearchHit { path: "f.iso", size: 800, age_days: 90 })
+    assert st.matched == 3
+    assert st.matched_bytes == 1900
+    assert st.hits.len() == 2
+    assert st.hits[0].path == "f.iso"
+    assert st.hits[1].path == "e.iso"
+}
+
+test "merge additive" {
+    let spec = SearchSpec { pattern: "*", top_n: 2 }
+    let a = SearchState {}
+    let b = SearchState {}
+    search_consider(mut a, spec.clone(), SearchHit { path: "a", size: 10 })
+    search_consider(mut b, spec.clone(), SearchHit { path: "b", size: 30 })
+    search_consider(mut b, spec.clone(), SearchHit { path: "c", size: 20 })
+    let m = search_merge(mut a, b, spec)
+    assert m.matched == 3
+    assert m.matched_bytes == 60
+    assert m.hits.len() == 2
+    assert m.hits[0].path == "b"
+}

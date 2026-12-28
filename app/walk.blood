@@ -68,6 +68,10 @@ pub struct WalkSummary {
     pub cloud_placeholders: u64 = 0
     pub allocated_source: str = "unknown"
     pub types: Vec<WalkTypeTotal> = []
+    pub search_matched: u64 = 0
+    pub search_matched_bytes: u64 = 0
+    pub search_excluded: u64 = 0
+    pub search_hits: Vec<WalkEntry> = []
 }
 
 // Internal scan state; not part of the public API.
@@ -101,6 +105,8 @@ struct WalkState {
     collect_types: bool = false
     types: Vec<WalkTypeTotal> = []
     type_index: std.Map<str, u64> = std.Map.new<str, u64>()
+    search_spec: SearchSpec = SearchSpec {}
+    search_state: SearchState = SearchState {}
 }
 
 // First occurrence of a multi-link file in one partial; merge uses these
@@ -138,6 +144,7 @@ struct WalkBucket {
     top_n: u64
     dirs: Vec<WalkPending>
     collect_types: bool = false
+    search_spec: SearchSpec = SearchSpec {}
 }
 
 
@@ -252,6 +259,9 @@ fn walk_account_file(mut w: WalkState, path: str, st: std.sys.Stat) {
     if w.collect_types {
         walk_type_add_n(mut w, walk_ext_of_name(path.clone()), 1, st.len)
     }
+    if w.search_spec.pattern.len() > 0 {
+        search_consider(mut w.search_state, w.search_spec.clone(), SearchHit { path: path.clone(), size: st.len })
+    }
     walk_consider_largest(mut w, move path.clone(), st.len, 0)
 }
 
@@ -291,6 +301,9 @@ fn walk_account_enum_file(mut w: WalkState, path: str, e: WinffiDirEntry) -> u64
     }
     if w.collect_types {
         walk_type_add_n(mut w, walk_ext_of_name(path.clone()), 1, e.logical)
+    }
+    if w.search_spec.pattern.len() > 0 {
+        search_consider(mut w.search_state, w.search_spec.clone(), SearchHit { path: path.clone(), size: e.logical, allocated: e.allocated })
     }
     walk_consider_largest(mut w, move path.clone(), e.logical, e.allocated)
     e.allocated
@@ -577,7 +590,7 @@ fn walk_expand_dir(mut w: WalkState, dir: str, is_root: bool, own_allocated: u64
 
 // One worker: scan its bucket of frontier dirs into a fresh WalkState.
 fn walk_scan_bucket(bucket: WalkBucket) -> WalkState needs { std.sys.Fs, Kernel32 } {
-    let w = WalkState { top_n: bucket.top_n, collect_types: bucket.collect_types }
+    let w = WalkState { top_n: bucket.top_n, collect_types: bucket.collect_types, search_spec: bucket.search_spec.clone() }
     for d in bucket.dirs {
         let _ = walk_scan_dir(mut w, d.path.clone(), false, d.own_allocated)
     }
@@ -610,6 +623,9 @@ fn walk_merge_into(mut total: WalkState, move part: WalkState, mut global_multi:
     }
     for ty in part.types {
         walk_type_add_n(mut total, ty.ext.clone(), ty.files, ty.bytes)
+    }
+    if total.search_spec.pattern.len() > 0 {
+        total.search_state = search_merge(mut total.search_state, part.search_state.clone(), total.search_spec.clone())
     }
     for m in part.multi {
         if !global_multi.insert(m.key.clone()) {
@@ -702,6 +718,10 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
         }
         top_folders.push(d.clone())
     }
+    let search_hits: Vec<WalkEntry> = []
+    for h in w.search_state.hits {
+        search_hits.push(WalkEntry { path: h.path.clone(), size: h.size, allocated: if w.allocated_fallback { 0 } else { h.allocated }, age_days: h.age_days })
+    }
     let types = w.types
     types.sort_by { (a: WalkTypeTotal, b: WalkTypeTotal) -> std.Ordering => walk_type_order(a, b) }
     WalkSummary {
@@ -727,6 +747,10 @@ fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> 
         cloud_placeholders: w.cloud_placeholders,
         allocated_source: w.allocated_source.clone(),
         types,
+        search_matched: w.search_state.matched,
+        search_matched_bytes: w.search_state.matched_bytes,
+        search_excluded: w.search_state.excluded,
+        search_hits,
     }
 }
 
@@ -743,8 +767,12 @@ pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.s
 // frontier dir can delay an update past the interval (no shared
 // counter across workers in Blood 0.0.25 — see PROGRESS_API.md).
 pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, Kernel32 } {
+    walk_scan_prog_search(root, top_n, collect_types, SearchSpec {}, mut prog)
+}
+
+pub fn walk_scan_prog_search(root: str, top_n: u64, collect_types: bool, search_spec: SearchSpec, mut prog: Progress) -> WalkSummary needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, Kernel32 } {
     let timer = std.time.Timer.start()
-    let w = WalkState { top_n: walk_effective_top(top_n), collect_types }
+    let w = WalkState { top_n: walk_effective_top(top_n), collect_types, search_spec: search_spec.clone() }
     let st = try { std.sys.Fs.stat(root)? } catch {
         std.sys.IoError { .. } => {
             return walk_finish(move w, root.clone(), false, timer.elapsed_ms())
@@ -786,10 +814,10 @@ pub fn walk_scan_prog(root: str, top_n: u64, collect_types: bool, mut prog: Prog
                 while start < pending.len() {
                     let end = if start + 16 < pending.len() { start + 16 } else { pending.len() }
                     let buckets: Vec<WalkBucket> = [
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
-                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
+                        WalkBucket { top_n: w.top_n, dirs: [], collect_types: w.collect_types, search_spec: w.search_spec.clone() },
                     ]
                     let bi: u64 = 0
                     let di = start
