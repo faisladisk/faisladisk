@@ -1,0 +1,100 @@
+# FaislaDisk CI — Sprint 0 skeleton (DevOps lane, 28 Dec 2026)
+#
+# STATUS: Linux job is real and should pass today (docs/python checks only).
+# Windows job is a SKELETON: toolchain probe runs always; the Blood install +
+# build steps are gated behind repo variable BLOOD_CI_ENABLED=true and must
+# only be enabled after Lane 1 (toolchain spike) answers the TODO questions
+# below. Nothing in the gated steps is proven yet — do not treat a green
+# probe as a proven Windows build.
+#
+# TODO(Lane 1 spike) — exact questions to answer before enabling:
+#   Q1. Which Blood version is pinned in toolchain/PINNED.md, and does that
+#       release actually ship a Windows ZIP? (v0.0.19 did NOT include Windows;
+#       v0.0.22 shipped blood-0.0.22-windows-x86_64.zip + SHA256SUMS.txt.)
+#   Q2. Exact asset names + archive SHA-256 for the pinned version?
+#   Q3. Does tools/install/install.ps1 from that tag accept
+#       -ArchivePath/-ChecksumsPath/-InstallRoot/-NoPathUpdate on a clean
+#       windows-2022 runner, and where does blood.exe land afterwards?
+#   Q4. Does the runner's preinstalled Clang/lld-link/MSVC/SDK satisfy Blood
+#       (Clang 16+, lld-link, MSVC C++ Build Tools, Windows SDK), or must
+#       LLVM be installed (winget install LLVM.LLVM) as a step?
+#   Q5. Exact build command + entry module for this repo
+#       (blood build <entry> -o dist/faisladisk.exe ?) and does
+#       BLOOD_CPU=x86-64 produce an exe that runs on the N4200 (no AVX2)?
+#   Q6. Does `blood test` run on Windows for this package, or Linux-only?
+#
+# Sources for requirements (checked 28 Dec 2026):
+#   https://github.com/anomalyco/blood/issues/4301  (install.ps1 behaviour,
+#     BLOOD_CPU=x86-64 for builds without AVX2, windows.yml)
+#   https://useblood.dev/blog/how-to-install-blood/ (Windows experimental;
+#     Clang 16+, lld-link, MSVC Build Tools, Windows SDK)
+
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pin discipline: exact version + archive SHA-256 live in
+  # toolchain/PINNED.md (Lane 1). Keep this in sync; upgrade only between
+  # sprints/phases, on a branch, with full test pass.
+  BLOOD_VERSION: "0.0.25" # TODO(Lane 1): confirm pinned version
+  # CRITICAL: default Blood tuning is x86-64-v3 (AVX2). Zefi's Pentium N4200
+  # has no AVX2 — every Windows build MUST set this or the exe crashes there.
+  BLOOD_CPU: "x86-64"
+
+jobs:
+  linux:
+    name: Linux (docs + python tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate workflow + packaging YAML
+        run: |
+          python -m pip install --quiet pyyaml
+          python - <<'PY'
+          import glob, yaml
+          for f in sorted(glob.glob(".github/workflows/*.yml")):
+              yaml.safe_load(open(f)); print("ok", f)
+          for f in sorted(glob.glob("packaging/*.yaml")):
+              list(yaml.safe_load_all(open(f))); print("ok", f)
+          PY
+
+      - name: Python reference tests (if present)
+        run: |
+          if ls tests/test_*.py >/dev/null 2>&1; then
+            python -m pip install --quiet pytest
+            python -m pytest tests/ -q
+          else
+            echo "No python tests yet (Sprint 0) — skipping, not a pass claim."
+          fi
+
+      # TODO(Lane 1): once Blood-on-Linux spike passes, add pinned Blood
+      # install + `blood check` / `blood test` steps here.
+
+  windows:
+    name: Windows build (skeleton, gated)
+    # Pinned image, NOT windows-latest: spec notes a recent Clang/MSVC
+    # mismatch on windows-latest. Revisit pin deliberately, not by drift.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain probe (always runs — evidence, not proof of build)
+        shell: pwsh
+        run: |
