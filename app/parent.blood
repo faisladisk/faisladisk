@@ -423,13 +423,7 @@ pub fn parent_chunk_records(
     if wire_rd_u64_le(payload, 0) != expected_first_record { return .None }
     let body = payload.len() - 8
     if body % record_size != 0 { return .None }
-    let out: Vec<u8> = []
-    let i: u64 = 8
-    while i < payload.len() {
-        out.push(payload[i])
-        i = i + 1
-    }
-    .Some(out)
+    .Some(payload[8..payload.len()].to_vec())
 }
 
 // --- session state machine (pure) --------------------------------------------
@@ -718,31 +712,21 @@ pub fn parent_utf16_nul(path: str) -> Vec<u16> {
 priv fn parent_keep<T>(_v: T) {}
 
 priv fn parent_zeros_u8(n: u64) -> Vec<u8> {
-    let buf: Vec<u8> = []
-    while buf.len() < n {
-        buf.push(0u8)
-    }
-    buf
+    std.Vec.filled<u8>(n, 0u8)
 }
 
 priv fn parent_zeros_u16(n: u64) -> Vec<u16> {
-    let buf: Vec<u16> = []
-    while buf.len() < n {
-        buf.push(0u16)
-    }
-    buf
+    std.Vec.filled<u16>(n, 0u16)
 }
 
 // Units up to the first NUL (Win32 output buffers are NUL-terminated;
 // trailing capacity is not part of the string).
 priv fn parent_utf16_trimmed(buf: [u16]) -> Vec<u16> {
-    let out: Vec<u16> = []
     let i: u64 = 0
     while i < buf.len() && buf[i] != 0u16 {
-        out.push(buf[i])
         i = i + 1
     }
-    out
+    buf[0..i].to_vec()
 }
 
 priv fn parent_now_ms() -> u64 needs { ParentKernel32 } {
@@ -1062,23 +1046,18 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
             parent_session_read_eof(mut session)
             break
         }
-        let data: Vec<u8> = []
-        let i: u64 = 0
-        while i < bytes_read.to_u64() {
-            data.push(read_buf[i])
-            i = i + 1
-        }
+        let data = read_buf.slice(0, bytes_read.to_u64())
         let frames = wire_frame_stream_feed(mut stream, data)
         let fi: u64 = 0
         while fi < frames.len() {
-            let frame = frames[fi].clone()
+            // Index, never clone: a chunk frame payload is ~4 MiB.
             let now = parent_now_ms()
-            if frame.frame_type == WIRE_FRAME_HELLO {
+            if frames[fi].frame_type == WIRE_FRAME_HELLO {
                 parent_debug("frame_hello", 0u32)
                 if session.state != PARENT_STATE_AUTHENTICATING {
                     parent_session_protocol_error(mut session)
                 } else {
-                    match wire_validate_hello(frame.payload, nonce.clone()) {
+                    match wire_validate_hello(frames[fi].payload, nonce.clone()) {
                         .Some(claimed_pid) => parent_session_hello(
                             mut session,
                             true,
@@ -1088,13 +1067,13 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
                         .None => parent_session_hello(mut session, false, 0u32, now)
                     }
                 }
-            } else if frame.frame_type == WIRE_FRAME_VOLUME_INFO {
+            } else if frames[fi].frame_type == WIRE_FRAME_VOLUME_INFO {
                 parent_debug("frame_volume_info", 0u32)
                 if session.state != PARENT_STATE_STREAMING
                     || record_size != 0 {
                     parent_session_protocol_error(mut session)
                 } else {
-                    match parent_parse_volume_info(frame.payload) {
+                    match parent_parse_volume_info(frames[fi].payload) {
                         .Some(geometry) => {
                             record_size = geometry.0
                             total_records = geometry.1
@@ -1107,12 +1086,12 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
                         .None => parent_session_protocol_error(mut session)
                     }
                 }
-            } else if frame.frame_type == WIRE_FRAME_MFT_CHUNK {
+            } else if frames[fi].frame_type == WIRE_FRAME_MFT_CHUNK {
                 if session.state != PARENT_STATE_STREAMING {
                     parent_session_protocol_error(mut session)
                 } else {
                     match parent_chunk_records(
-                        frame.payload,
+                        frames[fi].payload,
                         record_size,
                         session.records_received,
                     ) {
@@ -1124,14 +1103,14 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
                         .None => parent_session_protocol_error(mut session)
                     }
                 }
-            } else if frame.frame_type == WIRE_FRAME_END {
+            } else if frames[fi].frame_type == WIRE_FRAME_END {
                 parent_debug_value("frame_end_records", session.records_received)
                 if session.state != PARENT_STATE_STREAMING
-                    || frame.payload.len() != 20 {
+                    || frames[fi].payload.len() != 20 {
                     parent_session_protocol_error(mut session)
                 } else {
-                    let end_records = wire_rd_u64_le(frame.payload, 0)
-                    let end_bytes = wire_rd_u64_le(frame.payload, 8)
+                    let end_records = wire_rd_u64_le(frames[fi].payload, 0)
+                    let end_bytes = wire_rd_u64_le(frames[fi].payload, 8)
                     if end_records != total_records
                         || end_records != session.records_received
                         || record_size == 0
@@ -1144,20 +1123,20 @@ pub fn parent_try_fast(scan_path: str) -> ParentOutcome
                         parent_session_end(mut session)
                     }
                 }
-            } else if frame.frame_type == WIRE_FRAME_ERROR {
+            } else if frames[fi].frame_type == WIRE_FRAME_ERROR {
                 parent_debug("frame_error", 0u32)
-                if frame.payload.len() != 8 {
+                if frames[fi].payload.len() != 8 {
                     parent_session_protocol_error(mut session)
                 } else {
                     parent_debug_value(
                         "helper_error_stage",
-                        wire_rd_u32_le(frame.payload, 0).to_u64(),
+                        wire_rd_u32_le(frames[fi].payload, 0).to_u64(),
                     )
-                    parent_debug("helper_error", wire_rd_u32_le(frame.payload, 4))
+                    parent_debug("helper_error", wire_rd_u32_le(frames[fi].payload, 4))
                     parent_session_helper_error(
                         mut session,
-                        wire_rd_u32_le(frame.payload, 0),
-                        wire_rd_u32_le(frame.payload, 4),
+                        wire_rd_u32_le(frames[fi].payload, 0),
+                        wire_rd_u32_le(frames[fi].payload, 4),
                     )
                 }
             } else {

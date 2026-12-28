@@ -1,0 +1,700 @@
+namespace mftopt
+
+// FaislaDisk MFT optimisation Lane B — reverse-depth folder aggregation.
+//
+// Problem (app/mft.blood mft_build, read-only for this lane): folder
+// subtree totals are built by walking every contribution up the whole
+// ancestor chain — mft_accumulate_all per file link (3 hash-map
+// get+insert pairs per ancestor level), mft_accumulate per reparse link
+// and per directory's own index allocation. Cost O(links * depth) with
+// ~7 map ops per file-link level. Header comment in app/mft.blood
+// already flags this: "reverse-depth aggregation is a later
+// optimisation, semantics identical."
+//
+// This spike prototypes that optimisation at the aggregation boundary:
+// the inputs are exactly what mft_build has after its (unchanged)
+// filtering passes —
+//   dirs:  in-tree real directories INCLUDING the scan root, each with
+//          its primary parent record (root's parent is ignored), path,
+//          and own index allocation (MftRecord.total_allocated).
+//   links: accepted canonical links only (state == IN, dir aliases
+//          already dropped): file links and reparse leaves, each with
+//          parent_record, logical, allocated. Hardlinks appear once
+//          per link, exactly as pass 3 accounts them.
+// Contract (guaranteed by mft_build's ST_IN resolution): every non-root
+// dir's parent is the root or another in-tree dir; every link's parent
+// is the root or an in-tree dir; the dir parent graph is acyclic and
+// reaches the root. Orphan/cycle/outside links never reach aggregation
+// in app code, so they are out of scope here by construction.
+//
+// Naive below is adapted line-for-line from mft_build's seeding loop +
+// mft_accumulate / mft_accumulate_all (hash maps keyed by record).
+// Fast is the proposed replacement:
+//   1. Dense slot per dir (slot = index in dirs); three Vec<u64>
+//      accumulators (size/files/alloc) indexed by slot, seeded with
+//      each dir's own allocation. No hash map in the hot loop; the
+//      only map is record->slot, touched once per dir and once per
+//      link (integration can drop even that by storing parent_slot in
+//      MftLink — see README).
+//   2. Direct seeding: each link adds to its immediate parent slot
+//      only — O(1) per link instead of O(depth). Reparse adds alloc
+//      only; file adds logical + 1 file + alloc (apparent, per link,
+//      so hardlinks count per link exactly as naive).
+//   3. Depth per dir by memoised parent walk over the slot array:
+//      each dir is pushed onto a chain at most once, so O(dirs)
+//      total, not O(dirs * depth).
+//   4. Counting sort of slots by depth (O(dirs + max_depth), flat
+//      arrays, no comparison sort), then propagate each dir's
+//      completed subtree totals into its parent slot in strictly
+//      decreasing depth order. A parent is exactly one level
+//      shallower, so when a dir is propagated all of its descendants
+//      have already propagated into it. Root receives propagation
+//      too (naive also accumulates into root), so root totals match
+//      bit-for-bit; app code may skip that final add since root is
+//      excluded from top_folders and its folder totals are unread.
+//
+// Equivalence argument: naive subtree[d] = own_alloc[d] + sum over
+// descendant file links (logical/1/alloc) + descendant reparse alloc
+// + descendant dirs' own alloc. Fast computes the same sum partitioned
+// by immediate parent: direct[d] + sum over child dirs subtree[child],
+// which telescopes to the identical set of contributions. Addition
+// order differs; u64 addition is associative/commutative (mod 2^64),
+// and real totals are bounded by volume size, so results are exact.
+//
+// Complexity: naive O(links * depth) rollup steps, ~7 map ops per
+// file level; fast O(links + dirs + max_depth) steps, 1 map get per
+// link + 3 array read-modify-writes, 1 propagation (3 array RMWs)
+// per non-root dir. Memory fast: ~6 Vec<u64> of dirs length
+// (size/files/alloc/parent_slot/depth/order) = 48 B/dir vs three
+// hash maps in naive.
+//
+// Counters: rollup_steps = ancestor iterations (naive) vs direct adds
+// + propagations (fast); map_ops = hash get/insert calls in the
+// aggregation phase; depth_steps = memoised-walk chain pushes (fast).
+
+struct DirIn {
+    record: u64
+    parent_record: u64
+    path: str
+    own_alloc: u64
+}
+
+struct LinkIn {
+    parent_record: u64
+    is_reparse: bool
+    logical: u64
+    alloc: u64
+}
+
+struct Total {
+    record: u64
+    path: str
+    size: u64
+    files: u64
+    alloc: u64
+}
+
+struct AggResult {
+    totals: Vec<Total> = []
+    top: Vec<Total> = []
+    rollup_steps: u64 = 0
+    map_ops: u64 = 0
+    depth_steps: u64 = 0
+}
+
+struct Counter {
+    steps: u64 = 0
+    map_ops: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Shared: top folders from per-dir totals (root excluded, size desc,
+// path asc tie-break, capped at top_n) — mirrors mft_build's tail.
+// ---------------------------------------------------------------------------
+fn top_from(totals: Vec<Total>, root_record: u64, top_n: u64) -> Vec<Total> {
+    let folders: Vec<Total> = []
+    for t in totals {
+        if t.record != root_record {
+            folders.push(t.clone())
+        }
+    }
+    folders.sort_by { (a: Total, b2: Total) -> std.Ordering =>
+        match b2.size.cmp(a.size) {
+            .Equal => a.path.cmp(b2.path),
+            other => other,
+        }
+    }
+    let out: Vec<Total> = []
+    for f in folders {
+        if out.len() >= top_n {
+            break
+        }
+        out.push(f.clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Naive: adapted from app/mft.blood (seeding loop, mft_accumulate,
+// mft_accumulate_all, mft_map_or_zero), counters added.
+// ---------------------------------------------------------------------------
+fn map_or_zero(map: std.Map<u64, u64>, key: u64, mut c: Counter) -> u64 {
+    c.map_ops = c.map_ops + 1
+    match map.get_cloned(key) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+fn naive_accumulate(mut folder_alloc: std.Map<u64, u64>,
+                    primary: std.Map<u64, u64>, root_record: u64,
+                    start_parent: u64, allocated: u64, mut c: Counter) {
+    let cur = start_parent
+    while true {
+        c.steps = c.steps + 1
+        folder_alloc.insert(cur, map_or_zero(folder_alloc, cur, mut c) + allocated)
+        c.map_ops = c.map_ops + 1
+        if cur == root_record {
+            return
+        }
+        c.map_ops = c.map_ops + 1
+        match primary.get_cloned(cur) {
+            .Some(parent) => { cur = parent }
+            .None => { return }
+        }
+    }
+}
+
+fn naive_accumulate_all(mut folder_size: std.Map<u64, u64>,
+                        mut folder_files: std.Map<u64, u64>,
+                        mut folder_alloc: std.Map<u64, u64>,
+                        primary: std.Map<u64, u64>, root_record: u64,
+                        start_parent: u64, logical: u64, allocated: u64,
+                        mut c: Counter) {
+    let cur = start_parent
+    while true {
+        c.steps = c.steps + 1
+        folder_size.insert(cur, map_or_zero(folder_size, cur, mut c) + logical)
+        folder_files.insert(cur, map_or_zero(folder_files, cur, mut c) + 1)
+        folder_alloc.insert(cur, map_or_zero(folder_alloc, cur, mut c) + allocated)
+        c.map_ops = c.map_ops + 3
+        if cur == root_record {
+            return
+        }
+        c.map_ops = c.map_ops + 1
+        match primary.get_cloned(cur) {
+            .Some(parent) => { cur = parent }
+            .None => { return }
+        }
+    }
+}
+
+fn aggregate_naive(dirs: Vec<DirIn>, links: Vec<LinkIn>,
+                   root_record: u64, top_n: u64) -> AggResult {
+    let c = Counter {}
+    let primary = std.Map.new<u64, u64>()
+    for d in dirs {
+        if d.record != root_record {
+            primary.insert(d.record, d.parent_record)
+        }
+    }
+    let folder_size = std.Map.new<u64, u64>()
+    let folder_files = std.Map.new<u64, u64>()
+    let folder_alloc = std.Map.new<u64, u64>()
+    // Seeding loop, as in mft_build: own alloc into self + ancestors.
+    for d in dirs {
+        folder_size.insert(d.record, map_or_zero(folder_size, d.record, mut c))
+        folder_files.insert(d.record, map_or_zero(folder_files, d.record, mut c))
+        folder_alloc.insert(d.record,
+            map_or_zero(folder_alloc, d.record, mut c) + d.own_alloc)
+        c.map_ops = c.map_ops + 3
+        if d.record != root_record {
+            naive_accumulate(mut folder_alloc, primary, root_record,
+                d.parent_record, d.own_alloc, mut c)
+        }
+    }
+    for link in links {
+        if link.is_reparse {
+            naive_accumulate(mut folder_alloc, primary, root_record,
+                link.parent_record, link.alloc, mut c)
+        } else {
+            naive_accumulate_all(mut folder_size, mut folder_files,
+                mut folder_alloc, primary, root_record,
+                link.parent_record, link.logical, link.alloc, mut c)
+        }
+    }
+    let totals: Vec<Total> = []
+    for d in dirs {
+        totals.push(Total {
+            record: d.record,
+            path: d.path.clone(),
+            size: map_or_zero(folder_size, d.record, mut c),
+            files: map_or_zero(folder_files, d.record, mut c),
+            alloc: map_or_zero(folder_alloc, d.record, mut c),
+        })
+    }
+    AggResult {
+        top: top_from(totals, root_record, top_n),
+        totals,
+        rollup_steps: c.steps,
+        map_ops: c.map_ops,
+        depth_steps: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast: reverse-depth aggregation over dense slot arrays.
+// ---------------------------------------------------------------------------
+fn aggregate_fast(dirs: Vec<DirIn>, links: Vec<LinkIn>,
+                  root_record: u64, top_n: u64) -> AggResult {
+    let n = dirs.len()
+    let map_ops: u64 = 0
+    let slot_by = std.Map.new<u64, u64>()
+    let size: Vec<u64> = []
+    let files: Vec<u64> = []
+    let alloc: Vec<u64> = []
+    let root_slot: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        slot_by.insert(dirs[i].record, i)
+        map_ops = map_ops + 1
+        if dirs[i].record == root_record {
+            root_slot = i
+        }
+        size.push(0)
+        files.push(0)
+        alloc.push(dirs[i].own_alloc)
+        i = i + 1
+    }
+    // Parent slot per dir (sentinel n for root).
+    let parent_slot: Vec<u64> = []
+    i = 0
+    while i < n {
+        if i == root_slot {
+            parent_slot.push(n)
+        } else {
+            map_ops = map_ops + 1
+            match slot_by.get_cloned(dirs[i].parent_record) {
+                .Some(s) => { parent_slot.push(s) }
+                // Contract violation (parent not in-tree): attach to
+                // root rather than panic; app filtering prevents this.
+                .None => { parent_slot.push(root_slot) }
+            }
+        }
+        i = i + 1
+    }
+    // Direct seeding: O(1) per link.
+    let steps: u64 = 0
+    for link in links {
+        map_ops = map_ops + 1
+        match slot_by.get_cloned(link.parent_record) {
+            .Some(s) => {
+                steps = steps + 1
+                if link.is_reparse {
+                    alloc[s] = alloc[s] + link.alloc
+                } else {
+                    size[s] = size[s] + link.logical
+                    files[s] = files[s] + 1
+                    alloc[s] = alloc[s] + link.alloc
+                }
+            }
+            .None => {}
+        }
+    }
+    // Depth by memoised parent walk: each dir pushed at most once.
+    let depth: Vec<u64> = []
+    let known: Vec<bool> = []
+    i = 0
+    while i < n {
+        depth.push(0)
+        known.push(false)
+        i = i + 1
+    }
+    known[root_slot] = true
+    let depth_steps: u64 = 0
+    let max_depth: u64 = 0
+    i = 0
+    while i < n {
+        if !known[i] {
+            let chain: Vec<u64> = []
+            let cur = i
+            while !known[cur] {
+                chain.push(cur)
+                depth_steps = depth_steps + 1
+                cur = parent_slot[cur]
+            }
+            let d = depth[cur]
+            let j = chain.len()
+            while j > 0 {
+                j = j - 1
+                d = d + 1
+                depth[chain[j]] = d
+                known[chain[j]] = true
+                if d > max_depth {
+                    max_depth = d
+                }
+            }
+        }
+        i = i + 1
+    }
+    // Counting sort slots by depth ascending into `order`.
+    let counts: Vec<u64> = []
+    i = 0
+    while i <= max_depth {
+        counts.push(0)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        counts[depth[i]] = counts[depth[i]] + 1
+        i = i + 1
+    }
+    let offsets: Vec<u64> = []
+    let running: u64 = 0
+    i = 0
+    while i <= max_depth {
+        offsets.push(running)
+        running = running + counts[i]
+        i = i + 1
+    }
+    let order: Vec<u64> = []
+    i = 0
+    while i < n {
+        order.push(0)
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let d = depth[i]
+        order[offsets[d]] = i
+        offsets[d] = offsets[d] + 1
+        i = i + 1
+    }
+    // Propagate deepest-first into parent slot.
+    let k = n
+    while k > 0 {
+        k = k - 1
+        let s = order[k]
+        if s != root_slot {
+            let p = parent_slot[s]
+            steps = steps + 1
+            size[p] = size[p] + size[s]
+            files[p] = files[p] + files[s]
+            alloc[p] = alloc[p] + alloc[s]
+        }
+    }
+    let totals: Vec<Total> = []
+    i = 0
+    while i < n {
+        totals.push(Total {
+            record: dirs[i].record,
+            path: dirs[i].path.clone(),
+            size: size[i],
+            files: files[i],
+            alloc: alloc[i],
+        })
+        i = i + 1
+    }
+    AggResult {
+        top: top_from(totals, root_record, top_n),
+        totals,
+        rollup_steps: steps,
+        map_ops,
+        depth_steps,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic trees + equivalence tests.
+// ---------------------------------------------------------------------------
+fn assert_same(a: AggResult, b: AggResult) {
+    assert a.totals.len() == b.totals.len()
+    let i: u64 = 0
+    while i < a.totals.len() {
+        assert a.totals[i].record == b.totals[i].record
+        assert a.totals[i].path == b.totals[i].path
+        assert a.totals[i].size == b.totals[i].size
+        assert a.totals[i].files == b.totals[i].files
+        assert a.totals[i].alloc == b.totals[i].alloc
+        i = i + 1
+    }
+    assert a.top.len() == b.top.len()
+    i = 0
+    while i < a.top.len() {
+        assert a.top[i].record == b.top[i].record
+        assert a.top[i].path == b.top[i].path
+        assert a.top[i].size == b.top[i].size
+        assert a.top[i].files == b.top[i].files
+        assert a.top[i].alloc == b.top[i].alloc
+        i = i + 1
+    }
+}
+
+fn check(dirs: Vec<DirIn>, links: Vec<LinkIn>, root_record: u64,
+         top_n: u64) -> (AggResult, AggResult) {
+    let naive = aggregate_naive(dirs, links, root_record, top_n)
+    let fast = aggregate_fast(dirs, links, root_record, top_n)
+    assert_same(naive, fast)
+    (naive, fast)
+}
+
+// Mirrors app mft_t_sample_records aggregation inputs: C:\ (5) >
+// Users(100) > Zefi(101); Downloads(102); hardlink shared.bin in both
+// Zefi and Downloads; reparse junction leaf in root (alloc 4096);
+// empty.dat zero-byte. Expected values match the app test asserts.
+fn sample_dirs() -> Vec<DirIn> {
+    [
+        DirIn { record: 5, parent_record: 5, path: "C:\\", own_alloc: 4096 },
+        DirIn { record: 100, parent_record: 5, path: "C:\\Users", own_alloc: 4096 },
+        DirIn { record: 101, parent_record: 100, path: "C:\\Users\\Zefi", own_alloc: 4096 },
+        DirIn { record: 102, parent_record: 5, path: "C:\\Downloads", own_alloc: 4096 },
+    ]
+}
+
+fn sample_links() -> Vec<LinkIn> {
+    [
+        LinkIn { parent_record: 101, is_reparse: false, logical: 5000, alloc: 8192 },
+        LinkIn { parent_record: 101, is_reparse: false, logical: 10, alloc: 4096 },
+        LinkIn { parent_record: 101, is_reparse: false, logical: 100, alloc: 4096 },
+        LinkIn { parent_record: 102, is_reparse: false, logical: 100, alloc: 4096 },
+        LinkIn { parent_record: 102, is_reparse: false, logical: 0, alloc: 0 },
+        LinkIn { parent_record: 5, is_reparse: true, logical: 0, alloc: 4096 },
+    ]
+}
+
+test "sample tree identical, exact known totals" {
+    let (naive, fast) = check(sample_dirs(), sample_links(), 5, 10)
+    // Users subtree apparent = 5000+10+100; alloc own+Zefi+files.
+    assert fast.top[0].path == "C:\\Users"
+    assert fast.top[0].size == 5110
+    assert fast.top[0].files == 3
+    assert fast.top[0].alloc == 4096 + 4096 + 8192 + 4096 + 4096
+    assert fast.top[1].path == "C:\\Users\\Zefi"
+    assert fast.top[2].path == "C:\\Downloads"
+    assert fast.top[2].size == 100
+    assert fast.top[2].files == 2
+    // Root total (unread by app, matched anyway): all apparent bytes,
+    // hardlink counted twice; alloc incl. reparse + all dir own.
+    assert fast.totals[0].size == 5210
+    assert fast.totals[0].files == 5
+    assert fast.totals[0].alloc == 4096 * 4 + 8192 + 4096 * 3 + 4096
+    // Fast steps = links + non-root dirs; naive strictly more.
+    assert fast.rollup_steps == 6 + 3
+    assert naive.rollup_steps > fast.rollup_steps
+    assert fast.depth_steps <= 3
+}
+
+test "deep chain 500: identical, naive quadratic steps" {
+    let dirs: Vec<DirIn> = [
+        DirIn { record: 5, parent_record: 5, path: "C:\\", own_alloc: 4096 },
+    ]
+    let links: Vec<LinkIn> = []
+    let i: u64 = 0
+    while i < 500 {
+        let parent = if i == 0 { 5 } else { 1000 + i - 1 }
+        dirs.push(DirIn {
+            record: 1000 + i, parent_record: parent,
+            path: "C:\\c$i", own_alloc: 4096,
+        })
+        links.push(LinkIn {
+            parent_record: 1000 + i, is_reparse: false,
+            logical: 10, alloc: 4096,
+        })
+        i = i + 1
+    }
+    let (naive, fast) = check(dirs, links, 5, 10)
+    assert fast.top[0].size == 5000
+    assert fast.top[0].files == 500
+    assert fast.rollup_steps == 500 + 500
+    // Naive: file at depth d costs d+1 steps, dir own costs d:
+    // sum_{d=1..500} (2d+1) = 251000.
+    assert naive.rollup_steps == 251000
+    assert fast.depth_steps == 500
+}
+
+test "wide tree 200 dirs x 500 files identical" {
+    let dirs: Vec<DirIn> = [
+        DirIn { record: 5, parent_record: 5, path: "C:\\", own_alloc: 4096 },
+    ]
+    let links: Vec<LinkIn> = []
+    let d: u64 = 0
+    while d < 200 {
+        dirs.push(DirIn {
+            record: 1000 + d, parent_record: 5,
+            path: "C:\\dir$d", own_alloc: 4096,
+        })
+        let f: u64 = 0
+        while f < 500 {
+            links.push(LinkIn {
+                parent_record: 1000 + d, is_reparse: false,
+                logical: 100, alloc: 4096,
+            })
+            f = f + 1
+        }
+        d = d + 1
+    }
+    let (naive, fast) = check(dirs, links, 5, 10)
+    assert fast.top[0].size == 50000
+    assert fast.top[0].files == 500
+    assert fast.totals[0].size == 10000000
+    assert fast.rollup_steps == 100000 + 200
+    // Naive: each file 2 steps (dir + root), each dir own 1 step.
+    assert naive.rollup_steps == 200000 + 200
+}
+
+// Deterministic pseudo-random tree: 2000 dirs (parent = random earlier
+// dir, so depth varies and dirs arrive parent-before-child), 20000
+// file links, every 97th a reparse leaf, every 131st file duplicated
+// as a hardlink into another random dir, some zero sizes.
+fn random_tree(n_dirs: u64, n_links: u64) -> (Vec<DirIn>, Vec<LinkIn>) {
+    let state: u64 = 123456789
+    let dirs: Vec<DirIn> = [
+        DirIn { record: 5, parent_record: 5, path: "C:\\", own_alloc: 4096 },
+    ]
+    let i: u64 = 0
+    while i < n_dirs {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let pick = state % (i + 1)
+        let parent = if pick == 0 { 5 } else { 1000 + pick - 1 }
+        dirs.push(DirIn {
+            record: 1000 + i, parent_record: parent,
+            path: "C:\\d$i", own_alloc: 4096 * (1 + state % 4),
+        })
+        i = i + 1
+    }
+    let links: Vec<LinkIn> = []
+    let j: u64 = 0
+    while j < n_links {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let pick = state % (n_dirs + 1)
+        let parent = if pick == 0 { 5 } else { 1000 + pick - 1 }
+        let logical = (state % 1000) * 137
+        links.push(LinkIn {
+            parent_record: parent,
+            is_reparse: j % 97 == 0,
+            logical: if j % 89 == 0 { 0 } else { logical },
+            alloc: 4096 * (state % 8),
+        })
+        if j % 131 == 0 && j % 97 != 0 {
+            // Hardlink: same file, second link in a different dir.
+            state = (state * 1103515245 + 12345) % 2147483648
+            let pick2 = state % (n_dirs + 1)
+            let parent2 = if pick2 == 0 { 5 } else { 1000 + pick2 - 1 }
+            links.push(LinkIn {
+                parent_record: parent2, is_reparse: false,
+                logical: if j % 89 == 0 { 0 } else { logical },
+                alloc: 4096 * (state % 8),
+            })
+        }
+        j = j + 1
+    }
+    (dirs, links)
+}
+
+test "random tree 2000 dirs 20k links identical" {
+    let (dirs, links) = random_tree(2000, 20000)
+    let n_links = links.len()
+    let (naive, fast) = check(dirs, links, 5, 25)
+    assert fast.rollup_steps == n_links + 2000
+    assert fast.depth_steps <= 2000
+    assert naive.rollup_steps > fast.rollup_steps * 2
+    assert naive.map_ops > fast.map_ops * 4
+}
+
+test "dirs arriving child-before-parent identical" {
+    // mft_build seeds dirs in record order; a child record can precede
+    // its parent. Reverse the random dirs (root stays first is NOT
+    // assumed: move root to the end too).
+    let (dirs, links) = random_tree(300, 3000)
+    let rev: Vec<DirIn> = []
+    let i = dirs.len()
+    while i > 0 {
+        i = i - 1
+        rev.push(dirs[i].clone())
+    }
+    let n_links = links.len()
+    let (naive, fast) = check(rev, links, 5, 25)
+    assert fast.rollup_steps == n_links + 300
+    assert naive.rollup_steps > fast.rollup_steps
+}
+
+test "subtree root not volume root, file directly in root" {
+    let dirs: Vec<DirIn> = [
+        DirIn { record: 102, parent_record: 5, path: "D:\\Downloads", own_alloc: 4096 },
+        DirIn { record: 110, parent_record: 102, path: "D:\\Downloads\\sub", own_alloc: 8192 },
+    ]
+    let links: Vec<LinkIn> = [
+        LinkIn { parent_record: 102, is_reparse: false, logical: 100, alloc: 4096 },
+        LinkIn { parent_record: 110, is_reparse: false, logical: 50, alloc: 4096 },
+        LinkIn { parent_record: 110, is_reparse: true, logical: 0, alloc: 4096 },
+    ]
+    let (naive, fast) = check(dirs, links, 102, 10)
+    assert fast.top.len() == 1
+    assert fast.top[0].path == "D:\\Downloads\\sub"
+    assert fast.top[0].size == 50
+    assert fast.top[0].alloc == 8192 + 4096 + 4096
+    assert fast.totals[0].size == 150
+}
+
+test "hardlink same parent twice and shared ancestor" {
+    let dirs: Vec<DirIn> = [
+        DirIn { record: 5, parent_record: 5, path: "C:\\", own_alloc: 0 },
+        DirIn { record: 100, parent_record: 5, path: "C:\\A", own_alloc: 0 },
+        DirIn { record: 101, parent_record: 100, path: "C:\\A\\B", own_alloc: 0 },
+        DirIn { record: 102, parent_record: 100, path: "C:\\A\\C", own_alloc: 0 },
+    ]
+    // Same file linked twice in B and once in C: B counts it twice,
+    // A (shared ancestor) three times — apparent semantics.
+    let links: Vec<LinkIn> = [
+        LinkIn { parent_record: 101, is_reparse: false, logical: 10, alloc: 4096 },
+        LinkIn { parent_record: 101, is_reparse: false, logical: 10, alloc: 4096 },
+        LinkIn { parent_record: 102, is_reparse: false, logical: 10, alloc: 4096 },
+    ]
+    let (naive, fast) = check(dirs, links, 5, 10)
+    assert fast.top[0].path == "C:\\A"
+    assert fast.top[0].size == 30
+    assert fast.top[0].files == 3
+}
+
+test "empty root only and empty dirs tie-break by path" {
+    let (naive, fast) = check(
+        [DirIn { record: 5, parent_record: 5, path: "C:\\", own_alloc: 4096 }],
+        [], 5, 10)
+    assert fast.top.len() == 0
+    assert fast.totals[0].alloc == 4096
+
+    let dirs: Vec<DirIn> = [
+        DirIn { record: 5, parent_record: 5, path: "C:\\", own_alloc: 4096 },
+        DirIn { record: 100, parent_record: 5, path: "C:\\zeta", own_alloc: 4096 },
+        DirIn { record: 101, parent_record: 5, path: "C:\\alpha", own_alloc: 8192 },
+        DirIn { record: 102, parent_record: 5, path: "C:\\mid", own_alloc: 4096 },
+    ]
+    let (naive2, fast2) = check(dirs, [], 5, 2)
+    // All size 0: path asc, capped at top_n=2.
+    assert fast2.top.len() == 2
+    assert fast2.top[0].path == "C:\\alpha"
+    assert fast2.top[1].path == "C:\\mid"
+    assert fast2.top[0].alloc == 8192
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Scale run for counters (deterministic; timing is the caller's
+    // `time`): ~740k-link shape is the N4200 report, here 100k links
+    // over 20k dirs keeps the spike quick on any machine.
+    let (dirs, links) = random_tree(20000, 100000)
+    let n_dirs = dirs.len()
+    let n_links = links.len()
+    let naive = aggregate_naive(dirs, links, 5, 10)
+    let fast = aggregate_fast(dirs, links, 5, 10)
+    assert_same(naive, fast)
+    let ns = naive.rollup_steps
+    let fs = fast.rollup_steps
+    let nm = naive.map_ops
+    let fm = fast.map_ops
+    let ds = fast.depth_steps
+    try {
+        std.sys.Stdio.write_out(
+            "mft-opt spike: dirs=$n_dirs links=$n_links naive_steps=$ns fast_steps=$fs naive_map_ops=$nm fast_map_ops=$fm fast_depth_steps=$ds identical=true\n")?
+    } catch { std.sys.IoError { .. } => () }
+    0u8
+}

@@ -142,13 +142,7 @@ pub fn helper_rd_i64_le(buf: [u8], off: u64) -> i64 {
 }
 
 pub fn helper_zeros(n: u64) -> Vec<u8> {
-    let buf: Vec<u8> = []
-    let i: u64 = 0
-    while i < n {
-        buf.push(0u8)
-        i = i + 1
-    }
-    buf
+    std.Vec.filled<u8>(n, 0u8)
 }
 
 pub fn helper_mul_checked(a: u64, b: u64) -> Option<u64> {
@@ -365,12 +359,7 @@ pub fn helper_extract_mft_runlist(raw: [u8], sector: u64) -> (Option<HelperBoots
     if raw[0] != 0x46u8 || raw[1] != 0x49u8 || raw[2] != 0x4Cu8 || raw[3] != 0x45u8 {
         return (.None, HELPER_BOOT_BAD_SIG) // "FILE"
     }
-    let buf = helper_zeros(raw.len())
-    let c: u64 = 0
-    while c < raw.len() {
-        buf[c] = raw[c]
-        c = c + 1
-    }
+    let buf = raw[0..raw.len()].to_vec()
     let fix = helper_apply_fixup(mut buf, sector)
     if fix != HELPER_BOOT_OK {
         return (.None, fix)
@@ -421,12 +410,7 @@ pub fn helper_extract_mft_runlist(raw: [u8], sector: u64) -> (Option<HelperBoots
                 if runlist_off < 64 || runlist_off >= alen {
                     return (.None, HELPER_BOOT_CORRUPT)
                 }
-                let runlist: Vec<u8> = []
-                let i = pos + runlist_off
-                while i < pos + alen {
-                    runlist.push(buf[i])
-                    i = i + 1
-                }
+                let runlist = buf.slice(pos + runlist_off, pos + alen)
                 let boot = HelperBootstrap {
                     runlist,
                     has_attr_list,
@@ -711,7 +695,9 @@ pub fn helper_stream_next(plan: HelperStreamPlan, mut cursor: HelperStreamCursor
 // Tests drive this against synthetic fragmented/sparse volumes; a
 // segment reading past the image rejects instead of fabricating bytes.
 pub fn helper_stream_assemble(plan: HelperStreamPlan, volume: [u8]) -> Option<Vec<u8>> {
-    let out = helper_zeros(plan.total_bytes)
+    // Segments arrive in dst order, so append (bulk) instead of
+    // zero-filling the whole image and byte-copying into offsets.
+    let out: Vec<u8> = Vec.with_capacity(plan.total_bytes)
     let cursor = helper_stream_cursor_new()
     while true {
         match helper_stream_next(plan.clone(), mut cursor) {
@@ -720,18 +706,19 @@ pub fn helper_stream_assemble(plan: HelperStreamPlan, volume: [u8]) -> Option<Ve
                 let s: u64 = 0
                 while s < chunk.segments.len() {
                     let seg = chunk.segments[s].clone()
-                    if !seg.sparse {
+                    let dst_base = chunk.first_record * plan.record_size + seg.dst_offset
+                    if out.len() != dst_base {
+                        return .None
+                    }
+                    if seg.sparse {
+                        out.push_bytes(helper_zeros(seg.byte_length))
+                    } else {
                         if seg.byte_offset + seg.byte_length > volume.len() {
                             return .None
                         }
-                        let dst_base = chunk.first_record * plan.record_size + seg.dst_offset
-                        let i: u64 = 0
-                        while i < seg.byte_length {
-                            out[dst_base + i] = volume[seg.byte_offset + i]
-                            i = i + 1
-                        }
+                        out.push_bytes(volume[seg.byte_offset
+                            ..seg.byte_offset + seg.byte_length])
                     }
-                    // Sparse: out is already zero-filled.
                     s = s + 1
                 }
             }
@@ -756,13 +743,9 @@ pub fn helper_write_all(pipe: HelperHandle, buf: [u8]) -> bool needs { HelperKer
     while sent < buf.len() {
         let remaining = buf.len() - sent
         let this_write = if remaining > 1_048_576 { 1_048_576 } else { remaining }
-        // Scratch copy of exactly the unsent window (see header note).
-        let scratch: Vec<u8> = []
-        let i: u64 = 0
-        while i < this_write {
-            scratch.push(buf[sent + i])
-            i = i + 1
-        }
+        // Scratch copy of exactly the unsent window (see header note);
+        // slice() is a bulk memcpy, not a byte-at-a-time push loop.
+        let scratch = buf[sent..sent + this_write].to_vec()
         let written: u32 = 0
         let ok = HelperKernel32.write_file(pipe, scratch, this_write.to_u32(), mut written, .None)
         if ok == 0 || written == 0u32 {
@@ -825,26 +808,26 @@ pub fn helper_utf16_nul(path: str) -> Vec<u16> {
     units
 }
 
-// Seek + read exactly len bytes into dst[dst_off..]. Short reads loop
-// through a scratch buffer (same @ptr offset reason as helper_write_all).
-// A 0-byte read mid-extent is an error, never zero-fill: only planner-
-// marked sparse segments may be helper_zeros.
-pub fn helper_read_exact_at(
+// Seek + read exactly len bytes, appending them to dst. Short reads
+// loop through a scratch buffer (same @ptr offset reason as
+// helper_write_all), then bulk-append. Callers build chunk buffers by
+// appending segments in dst order (sparse segments append zeros), so
+// no offset copy into a pre-zeroed buffer is needed. A 0-byte read
+// mid-extent is an error, never zero-fill: only planner-marked sparse
+// segments may be helper_zeros.
+pub fn helper_read_exact_append(
     vol: HelperHandle,
     offset: u64,
     mut dst: Vec<u8>,
-    dst_off: u64,
     len: u64,
 ) -> (bool, u32) needs { HelperKernel32 } {
     if !std.os.windows() { return (false, HELPER_ERROR_NOT_IMPLEMENTED) }
-    if dst_off + len > dst.len() {
-        return (false, 0u32)
-    }
     let new_pos: i64 = 0
     let ok = HelperKernel32.set_file_pointer_ex(vol, offset.to_i64(), mut new_pos, HELPER_FILE_BEGIN)
     if ok == 0 {
         return (false, HelperKernel32.get_last_error())
     }
+    dst.reserve(len)
     let got: u64 = 0
     while got < len {
         let remaining = len - got
@@ -858,11 +841,7 @@ pub fn helper_read_exact_at(
         if read == 0u32 {
             return (false, 0u32) // EOF mid-extent: stage error upstream
         }
-        let i: u64 = 0
-        while i < read.to_u64() {
-            dst[dst_off + got + i] = scratch[i]
-            i = i + 1
-        }
+        dst.push_bytes(scratch.slice(0, read.to_u64()))
         got = got + read.to_u64()
     }
     (true, 0u32)
@@ -930,8 +909,8 @@ pub fn helper_stream(pipe: HelperHandle, volume_path: str) -> u32 needs { Helper
 
     // Step 4: bootstrap record 0 at mft_byte_offset.
     let record_size = geo.bytes_per_file_record.to_u64()
-    let rec0 = helper_zeros(record_size)
-    let boot_read = helper_read_exact_at(vol, geo.mft_byte_offset, mut rec0, 0, record_size)
+    let rec0: Vec<u8> = Vec.with_capacity(record_size)
+    let boot_read = helper_read_exact_append(vol, geo.mft_byte_offset, mut rec0, record_size)
     if !boot_read.0 {
         helper_send_error(pipe, WIRE_STAGE_BOOTSTRAP_READ, boot_read.1)
         let _ = HelperKernel32.close_handle(vol)
@@ -978,8 +957,8 @@ pub fn helper_stream(pipe: HelperHandle, volume_path: str) -> u32 needs { Helper
         }
     }
 
-    // Step 6: stream chunks. Buffer starts zeroed so sparse segments
-    // are correct by construction; real segments read_exact over them.
+    // Step 6: stream chunks. Segments append in dst order; sparse
+    // segments append zeros, real segments read_exact-append.
     let cursor = helper_stream_cursor_new()
     let seq: u32 = 1u32
     while true {
@@ -987,12 +966,14 @@ pub fn helper_stream(pipe: HelperHandle, volume_path: str) -> u32 needs { Helper
             .Some(c) => c
             .None => break
         }
-        let buf = helper_zeros(chunk.byte_length)
+        let buf: Vec<u8> = Vec.with_capacity(chunk.byte_length)
         let s: u64 = 0
         while s < chunk.segments.len() {
             let seg = chunk.segments[s].clone()
-            if !seg.sparse {
-                let r = helper_read_exact_at(vol, seg.byte_offset, mut buf, seg.dst_offset, seg.byte_length)
+            if seg.sparse {
+                buf.push_bytes(helper_zeros(seg.byte_length))
+            } else {
+                let r = helper_read_exact_append(vol, seg.byte_offset, mut buf, seg.byte_length)
                 if !r.0 {
                     helper_send_error(pipe, WIRE_STAGE_STREAM_READ, r.1)
                     let _ = HelperKernel32.close_handle(vol)

@@ -1,0 +1,770 @@
+namespace mftbench
+
+// FaislaDisk MFT optimisation bench (Lane F): deterministic synthetic
+// $MFT-like record set + in-process timing of mft_build from
+// mft.blood, which bench/mft_bench.py syncs VERBATIM from
+// app/mft.blood (namespace line only). So before/after numbers measure
+// the real app code, never a re-implementation. DO NOT hand-edit
+// mft.blood; edit app/mft.blood and re-run the harness.
+//
+// Shape (defaults): 740,000 records total (a well-used Windows C:),
+// Downloads subtree 33,216 descendants (Zefi's D:\Downloads receipt:
+// 33,216 items, README). Tree quotas: Windows 36% / Program Files 13% /
+// (x86) 9% / AppData 20% / source 5% / ProgramData 6% / Documents 4% /
+// media 3% / Public 2% / misc 2% of the non-Downloads remainder.
+// Branching is depth-shaped (wide shallow WinSxS-like, deep AppData /
+// node_modules-like, Downloads ~14.5% dirs like the real one: 5,508
+// dirs / 37,907 items in spikes/speed). Records are shuffled before
+// record numbers are assigned (record_number == MFT index, parents
+// scattered) so no optimisation can win by assuming parent-first order.
+// Sprinkled at realistic rates: DOS aliases ~25%, hardlink extra names
+// ~0.4%, reparse/cloud ~0.15%, zero-byte ~5%, resident (alloc 0) small
+// files, extension / not-ok file records ~0.1% each, orphans ~0.02%,
+// attr-list flags ~1%, NTFS metadata records 0-15 (root = 5).
+// Generation and the records.clone() handed to mft_build are timed
+// separately and EXCLUDED from build_us; the app moves its records in,
+// so clone cost is not part of the thing being optimised.
+//
+// Usage: mft-bench-bin [--total N] [--downloads N] [--seed N]
+//                      [--top N] [--scenario volume|downloads|both]
+// Output: one JSON object per line (shape, then one per scenario).
+
+const PROFILE_WINDOWS: u64 = 0
+const PROFILE_PROGRAM: u64 = 1
+const PROFILE_APPDATA: u64 = 2
+const PROFILE_DOWNLOADS: u64 = 3
+const PROFILE_MISC: u64 = 4
+
+const TAG_SYMLINK_B: u32 = 0xA000_000Cu32
+const TAG_JUNCTION_B: u32 = 0xA000_0003u32
+const TAG_CLOUD_B: u32 = 0x9000_001Au32
+const ATTR_RECALL_B: u32 = 0x0040_0000u32
+const ORPHAN_PARENT: u64 = 999_999_999
+
+struct DirRef {
+    temp: u64
+    rel_depth: u64
+    abs_depth: u64
+}
+
+struct Gen {
+    rng: u64 = 0x2545_F491_4F6C_DD1D
+    next_temp: u64 = 1000
+    counter: u64 = 0
+    records: Vec<MftRecord> = []
+    all_dirs: Vec<u64> = []
+    file_idx: Vec<u64> = []
+    dirs: u64 = 0
+    files: u64 = 0
+    downloads_descendants: u64 = 0
+    names: u64 = 0
+    dos_aliases: u64 = 0
+    hardlinks: u64 = 0
+    reparse: u64 = 0
+    zero_byte: u64 = 0
+    max_depth: u64 = 0
+    depth_hist: Vec<u64> = []
+    logical_sum: u64 = 0
+    allocated_sum: u64 = 0
+}
+
+fn rng_next(mut g: Gen) -> u64 {
+    // xorshift64: no overflowing multiply, identical on every platform.
+    let x = g.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    g.rng = x
+    x
+}
+
+fn rng_below(mut g: Gen, n: u64) -> u64 {
+    (rng_next(mut g) >> 11) % n
+}
+
+fn note_depth(mut g: Gen, depth: u64) {
+    while g.depth_hist.len() <= depth {
+        g.depth_hist.push(0)
+    }
+    g.depth_hist[depth] = g.depth_hist[depth] + 1
+    if depth > g.max_depth {
+        g.max_depth = depth
+    }
+}
+
+fn name_in(parent: u64, text: str, ns: u32, flags: u32) -> MftName {
+    MftName {
+        name_utf16: std.utf16.utf8_to_utf16(text),
+        parent_record: parent,
+        ns: ns,
+        dos_flags: flags,
+        reparse_tag: 0u32,
+    }
+}
+
+fn dir_stem(profile: u64, pick: u64) -> str {
+    if profile == PROFILE_WINDOWS {
+        let stems: Vec<str> = ["WinSxS", "System32", "SysWOW64", "servicing",
+            "assembly", "Microsoft.NET", "Fonts", "INF", "drivers", "catroot",
+            "SoftwareDistribution", "Installer", "Panther", "diagnostics"]
+        return stems[pick % stems.len()].clone()
+    }
+    if profile == PROFILE_APPDATA {
+        let stems: Vec<str> = ["node_modules", "Cache", "Code", "Packages",
+            "Local", "Roaming", "Temp", "GPUCache", "IndexedDB", "blob_storage",
+            "Session Storage", "extensions", "Crashpad", "Service Worker"]
+        return stems[pick % stems.len()].clone()
+    }
+    if profile == PROFILE_DOWNLOADS {
+        let stems: Vec<str> = ["setup-files", "isos", "courses", "videos",
+            "tools", "archives", "projects", "screenshots", "docs", "music",
+            "games", "backups", "tutorials", "drivers-pack"]
+        return stems[pick % stems.len()].clone()
+    }
+    let stems: Vec<str> = ["bin", "lib", "share", "data", "assets", "plugins",
+        "modules", "resources", "locale", "templates", "samples", "docs",
+        "vendor", "runtime", "common", "x64"]
+    stems[pick % stems.len()].clone()
+}
+
+fn file_name(mut g: Gen, profile: u64) -> str {
+    g.counter = g.counter + 1
+    let n = g.counter
+    let pick = rng_below(mut g, 16)
+    if profile == PROFILE_WINDOWS {
+        let stems: Vec<str> = ["api-ms-win-core", "kernel32", "ntdll", "user32",
+            "msvcrt", "ole32", "shell32", "advapi32", "sechost", "rpcrt4",
+            "win32k", "ntoskrnl", "hal", "ci", "fltmgr", "ksecdd"]
+        let exts: Vec<str> = ["dll", "dll", "dll", "exe", "sys", "mui", "cat", "inf"]
+        return "${stems[pick % stems.len()]}_$n.${exts[pick % exts.len()]}"
+    }
+    if profile == PROFILE_DOWNLOADS {
+        let stems: Vec<str> = ["setup", "installer", "lecture", "movie",
+            "archive", "project-final", "screenshot", "notes", "driver",
+            "tutorial-part", "backup", "game-repack", "ebook", "song",
+            "photo", "assignment"]
+        let exts: Vec<str> = ["exe", "msi", "mp4", "mkv", "zip", "iso", "pdf",
+            "png", "rar", "7z", "docx", "mp3", "jpg", "bin", "apk", "txt"]
+        return "${stems[pick % stems.len()]}_$n.${exts[pick % exts.len()]}"
+    }
+    if profile == PROFILE_APPDATA {
+        let stems: Vec<str> = ["index", "main", "chunk", "vendor", "runtime",
+            "cache-data", "leveldb", "manifest", "package", "bundle",
+            "worker", "service", "storage", "session", "log", "state"]
+        let exts: Vec<str> = ["js", "json", "log", "db", "dat", "pak", "bin",
+            "ts", "map", "css", "html", "node", "wasm", "tmp", "ldb", "sst"]
+        return "${stems[pick % stems.len()]}_$n.${exts[pick % exts.len()]}"
+    }
+    let stems: Vec<str> = ["report", "data", "config", "readme", "library",
+        "module", "resource", "template", "sample", "output", "input",
+        "shared", "common", "core", "util", "helper"]
+    let exts: Vec<str> = ["dll", "exe", "dat", "json", "xml", "txt", "png",
+        "bin", "lib", "pdb", "ini", "cfg", "html", "css", "js", "md"]
+    "${stems[pick % stems.len()]}_$n.${exts[pick % exts.len()]}"
+}
+
+// Logical size by bucket (roll /10000), quadratic-skewed within each
+// bucket so the mean lands ~300-400 KB/file: a ~250 GB used C: at
+// 740k records, Downloads ~10-15 GiB like the real one. Size magnitude
+// barely moves mft_build timing; it keeps totals honest to eyeball.
+fn sized(mut g: Gen, lo: u64, span: u64) -> u64 {
+    let x = rng_below(mut g, 1000)
+    lo + span * x * x / 1000000
+}
+
+fn file_size(mut g: Gen, profile: u64) -> u64 {
+    let roll = rng_below(mut g, 10000)
+    if roll < 500 {
+        return 0
+    }
+    if roll < 5200 {
+        return 1 + rng_below(mut g, 700)
+    }
+    if roll < 9000 {
+        return sized(mut g, 1024, 64512)
+    }
+    if roll < 9800 {
+        return sized(mut g, 65536, 458752)
+    }
+    if roll < 9950 {
+        return sized(mut g, 524288, 3670016)
+    }
+    if roll < 9980 {
+        return sized(mut g, 4194304, 62914560)
+    }
+    if roll < 9990 {
+        return sized(mut g, 16777216, 251658240)
+    }
+    if roll < 9999 {
+        return sized(mut g, 16777216, 117440512)
+    }
+    if profile == PROFILE_DOWNLOADS {
+        return sized(mut g, 536870912, 3758096384)
+    }
+    sized(mut g, 536870912, 1610612736)
+}
+
+fn allocated_for(mut g: Gen, logical: u64) -> u64 {
+    if logical == 0 || logical <= 700 {
+        return 0
+    }
+    // ~2% compressed/sparse: allocated well under logical.
+    if rng_below(mut g, 100) < 2 {
+        return (logical / 4 + 4095) / 4096 * 4096
+    }
+    (logical + 4095) / 4096 * 4096
+}
+
+fn add_dir(mut g: Gen, parent: u64, abs_depth: u64, profile: u64,
+           fixed_name: str) -> u64 {
+    let temp = g.next_temp
+    g.next_temp = g.next_temp + 1
+    let text = if fixed_name != "" {
+        fixed_name.clone()
+    } else {
+        g.counter = g.counter + 1
+        let stem = dir_stem(profile, rng_below(mut g, 64))
+        "$stem-${g.counter}"
+    }
+    let alloc = if rng_below(mut g, 10) < 8 { 4096 } else { 16384 }
+    g.records.push(MftRecord {
+        record_number: temp,
+        is_directory: true,
+        link_count: 1u32,
+        names: [name_in(parent, text, 1u32, 0x10u32)],
+        total_allocated: alloc,
+        has_attr_list: rng_below(mut g, 100) < 1,
+    })
+    g.all_dirs.push(temp)
+    g.dirs = g.dirs + 1
+    g.names = g.names + 1
+    g.allocated_sum = g.allocated_sum + alloc
+    note_depth(mut g, abs_depth)
+    temp
+}
+
+fn add_file(mut g: Gen, parent: u64, abs_depth: u64, profile: u64) {
+    let temp = g.next_temp
+    g.next_temp = g.next_temp + 1
+    let text = file_name(mut g, profile)
+    let logical = file_size(mut g, profile)
+    let alloc = allocated_for(mut g, logical)
+    let names: Vec<MftName> = [name_in(parent, text.clone(), 1u32, 0x20u32)]
+    // DOS 8.3 alias in the same parent (~25%): canonical-name drop path.
+    if rng_below(mut g, 100) < 25 {
+        g.counter = g.counter + 1
+        names.push(name_in(parent, "SHORT~${g.counter % 100}.TMP", 2u32, 0x20u32))
+        g.dos_aliases = g.dos_aliases + 1
+    }
+    let reparse_tag: u32 = 0u32
+    let roll = rng_below(mut g, 10000)
+    if roll < 15 {
+        // Reparse leaf: symlink / junction / cloud placeholder.
+        let kind = rng_below(mut g, 3)
+        if kind == 0 {
+            reparse_tag = TAG_SYMLINK_B
+        } else if kind == 1 {
+            reparse_tag = TAG_JUNCTION_B
+        } else {
+            reparse_tag = TAG_CLOUD_B
+            let first = names[0].clone()
+            first.dos_flags = first.dos_flags | ATTR_RECALL_B
+            names[0] = first
+        }
+        g.reparse = g.reparse + 1
+    }
+    if logical == 0 {
+        g.zero_byte = g.zero_byte + 1
+    }
+    let name_count = names.len()
+    g.file_idx.push(g.records.len())
+    g.records.push(MftRecord {
+        record_number: temp,
+        is_directory: reparse_tag == TAG_JUNCTION_B,
+        link_count: 1u32,
+        names: names,
+        reparse_tag: reparse_tag,
+        total_allocated: alloc,
+        total_logical: logical,
+        has_attr_list: rng_below(mut g, 100) < 1,
+    })
+    g.files = g.files + 1
+    g.names = g.names + name_count
+    g.logical_sum = g.logical_sum + logical
+    g.allocated_sum = g.allocated_sum + alloc
+    note_depth(mut g, abs_depth)
+}
+
+fn max_rel_depth(profile: u64) -> u64 {
+    if profile == PROFILE_APPDATA {
+        return 10
+    }
+    if profile == PROFILE_DOWNLOADS {
+        return 6
+    }
+    if profile == PROFILE_PROGRAM {
+        return 8
+    }
+    7
+}
+
+// Children planned for one expanded dir, by relative depth in its tree.
+fn planned_subdirs(mut g: Gen, rel_depth: u64, profile: u64) -> u64 {
+    if rel_depth >= max_rel_depth(profile) {
+        return 0
+    }
+    if rel_depth == 0 {
+        return 6 + rng_below(mut g, 8)
+    }
+    if rel_depth == 1 {
+        return 4 + rng_below(mut g, 7)
+    }
+    if rel_depth == 2 {
+        return 2 + rng_below(mut g, 6)
+    }
+    if rel_depth == 3 {
+        return 1 + rng_below(mut g, 4)
+    }
+    if rel_depth == 4 {
+        return rng_below(mut g, 4)
+    }
+    if rel_depth == 5 {
+        return rng_below(mut g, 3)
+    }
+    rng_below(mut g, 2)
+}
+
+fn planned_files(mut g: Gen, profile: u64) -> u64 {
+    if profile == PROFILE_DOWNLOADS {
+        return 1 + rng_below(mut g, 11)
+    }
+    if profile == PROFILE_WINDOWS {
+        return 2 + rng_below(mut g, 12)
+    }
+    if profile == PROFILE_APPDATA {
+        return 2 + rng_below(mut g, 14)
+    }
+    2 + rng_below(mut g, 11)
+}
+
+// Grow exactly `budget` descendants under root_temp (DFS so truncation
+// only leaves the final branch unexpanded; shape stays depth-shaped).
+fn grow_tree(mut g: Gen, root_temp: u64, root_abs_depth: u64,
+             profile: u64, budget: u64) {
+    let created: u64 = 0
+    let stack: Vec<DirRef> = [
+        DirRef { temp: root_temp, rel_depth: 0, abs_depth: root_abs_depth },
+    ]
+    while created < budget {
+        if stack.len() == 0 {
+            // Tree died out early (deep profile, small budget): re-expand
+            // the root rather than under-filling the quota.
+            stack.push(DirRef {
+                temp: root_temp, rel_depth: 0, abs_depth: root_abs_depth,
+            })
+        }
+        let dir = stack.pop() ?? DirRef {
+            temp: root_temp, rel_depth: 0, abs_depth: root_abs_depth,
+        }
+        let subdirs = planned_subdirs(mut g, dir.rel_depth, profile)
+        let s: u64 = 0
+        while s < subdirs && created < budget {
+            let child = add_dir(mut g, dir.temp, dir.abs_depth + 1, profile, "")
+            created = created + 1
+            stack.push(DirRef {
+                temp: child,
+                rel_depth: dir.rel_depth + 1,
+                abs_depth: dir.abs_depth + 1,
+            })
+            s = s + 1
+        }
+        let files = planned_files(mut g, profile)
+        let f: u64 = 0
+        while f < files && created < budget {
+            add_file(mut g, dir.temp, dir.abs_depth + 1, profile)
+            created = created + 1
+            f = f + 1
+        }
+    }
+    if profile == PROFILE_DOWNLOADS {
+        g.downloads_descendants = budget
+    }
+}
+
+fn add_metadata(mut g: Gen) {
+    // Records 0-15 exactly like NTFS; root (5) is the volume root.
+    let meta: Vec<str> = ["$$MFT", "$$MFTMirr", "$$LogFile", "$$Volume",
+        "$$AttrDef", ".", "$$Bitmap", "$$Boot", "$$BadClus", "$$Secure",
+        "$$Upcase", "$$Extend", "$$Quota", "$$ObjId", "$$Reparse", "$$UsnJrnl"]
+    let i: u64 = 0
+    while i < 16 {
+        let is_root = i == 5
+        g.records.push(MftRecord {
+            record_number: i,
+            is_directory: is_root,
+            link_count: 1u32,
+            names: [name_in(5, meta[i].clone(), 1u32, if is_root { 0x10u32 } else { 0x06u32 })],
+            total_allocated: if is_root { 4096 } else { 1048576 },
+            total_logical: if is_root { 0 } else { 1048576 },
+        })
+        if is_root {
+            g.all_dirs.push(5)
+        }
+        i = i + 1
+    }
+}
+
+// Post-pass sprinkles that need the whole forest: hardlink extra names,
+// extension / not-ok flips (files only, so no subtree is orphaned by
+// them), orphan parents.
+fn sprinkle(mut g: Gen) {
+    let n_files = g.file_idx.len()
+    let hardlinks = n_files * 4 / 1000
+    let i: u64 = 0
+    while i < hardlinks {
+        let idx = g.file_idx[rng_below(mut g, n_files)]
+        let parent = g.all_dirs[rng_below(mut g, g.all_dirs.len())]
+        let rec = g.records[idx].clone()
+        if rec.reparse_tag == 0u32 {
+            g.counter = g.counter + 1
+            rec.names.push(name_in(parent, "hardlink-${g.counter}.bin", 1u32, 0x20u32))
+            rec.link_count = rec.link_count + 1u32
+            g.records[idx] = rec
+            g.hardlinks = g.hardlinks + 1
+            g.names = g.names + 1
+        }
+        i = i + 1
+    }
+    let flips = n_files / 1000
+    i = 0
+    while i < flips {
+        let idx = g.file_idx[rng_below(mut g, n_files)]
+        let rec = g.records[idx].clone()
+        rec.is_extension = true
+        rec.base_record = 5
+        g.records[idx] = rec
+        i = i + 1
+    }
+    i = 0
+    while i < flips {
+        let idx = g.file_idx[rng_below(mut g, n_files)]
+        let rec = g.records[idx].clone()
+        rec.ok = false
+        rec.skip = 6u32
+        g.records[idx] = rec
+        i = i + 1
+    }
+    let orphans = n_files * 2 / 10000
+    i = 0
+    while i < orphans {
+        let idx = g.file_idx[rng_below(mut g, n_files)]
+        let rec = g.records[idx].clone()
+        if rec.names.len() > 0 {
+            let first = rec.names[0].clone()
+            first.parent_record = ORPHAN_PARENT
+            rec.names[0] = first
+            g.records[idx] = rec
+        }
+        i = i + 1
+    }
+}
+
+// Shuffle everything past the metadata block, then assign record
+// numbers by MFT index and remap parent refs temp -> final.
+fn shuffle_and_number(mut g: Gen) {
+    let n = g.records.len()
+    let i = n
+    while i > 17 {
+        i = i - 1
+        let j = 16 + rng_below(mut g, i - 15)
+        let tmp = g.records[i].clone()
+        g.records[i] = g.records[j].clone()
+        g.records[j] = tmp
+    }
+    let remap: Vec<u64> = []
+    let t: u64 = 0
+    while t < g.next_temp {
+        remap.push(t)
+        t = t + 1
+    }
+    i = 0
+    while i < n {
+        remap[g.records[i].record_number] = i
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        let rec = g.records[i].clone()
+        rec.record_number = i
+        let k: u64 = 0
+        while k < rec.names.len() {
+            let nm = rec.names[k].clone()
+            if nm.parent_record < g.next_temp {
+                nm.parent_record = remap[nm.parent_record]
+                rec.names[k] = nm
+            }
+            k = k + 1
+        }
+        g.records[i] = rec
+        i = i + 1
+    }
+}
+
+fn generate(total: u64, downloads: u64, seed: u64) -> Gen {
+    let g = Gen {}
+    if seed != 0 {
+        g.rng = seed
+    }
+    add_metadata(mut g)
+    // Skeleton (fixed names the scenarios resolve through).
+    let windows = add_dir(mut g, 5, 1, PROFILE_WINDOWS, "Windows")
+    let prog = add_dir(mut g, 5, 1, PROFILE_PROGRAM, "Program Files")
+    let prog86 = add_dir(mut g, 5, 1, PROFILE_PROGRAM, "Program Files (x86)")
+    let users = add_dir(mut g, 5, 1, PROFILE_MISC, "Users")
+    let progdata = add_dir(mut g, 5, 1, PROFILE_MISC, "ProgramData")
+    let svi = add_dir(mut g, 5, 1, PROFILE_MISC, "System Volume Information")
+    let recycle = add_dir(mut g, 5, 1, PROFILE_MISC, "$$Recycle.Bin")
+    let recovery = add_dir(mut g, 5, 1, PROFILE_MISC, "Recovery")
+    let zefi = add_dir(mut g, users, 2, PROFILE_MISC, "Zefi")
+    let public = add_dir(mut g, users, 2, PROFILE_MISC, "Public")
+    let default_user = add_dir(mut g, users, 2, PROFILE_MISC, "Default")
+    let dl = add_dir(mut g, zefi, 3, PROFILE_DOWNLOADS, "Downloads")
+    let appdata = add_dir(mut g, zefi, 3, PROFILE_APPDATA, "AppData")
+    let documents = add_dir(mut g, zefi, 3, PROFILE_MISC, "Documents")
+    let pictures = add_dir(mut g, zefi, 3, PROFILE_MISC, "Pictures")
+    let videos = add_dir(mut g, zefi, 3, PROFILE_MISC, "Videos")
+    let desktop = add_dir(mut g, zefi, 3, PROFILE_MISC, "Desktop")
+    let source = add_dir(mut g, zefi, 3, PROFILE_APPDATA, "source")
+
+    let skeleton = g.records.len()
+    let remainder = if total > skeleton + downloads {
+        total - skeleton - downloads
+    } else {
+        0
+    }
+    // Weights sum to 100; last tree takes the rounding slack so the
+    // total is exact.
+    let w_windows = remainder * 36 / 100
+    let w_prog = remainder * 13 / 100
+    let w_prog86 = remainder * 9 / 100
+    let w_appdata = remainder * 20 / 100
+    let w_source = remainder * 5 / 100
+    let w_progdata = remainder * 6 / 100
+    let w_documents = remainder * 4 / 100
+    let w_media = remainder * 3 / 100
+    let w_public = remainder * 2 / 100
+    let w_misc = remainder - (w_windows + w_prog + w_prog86 + w_appdata
+        + w_source + w_progdata + w_documents + w_media + w_public)
+
+    grow_tree(mut g, dl, 3, PROFILE_DOWNLOADS, downloads)
+    grow_tree(mut g, windows, 1, PROFILE_WINDOWS, w_windows)
+    grow_tree(mut g, prog, 1, PROFILE_PROGRAM, w_prog)
+    grow_tree(mut g, prog86, 1, PROFILE_PROGRAM, w_prog86)
+    grow_tree(mut g, appdata, 3, PROFILE_APPDATA, w_appdata)
+    grow_tree(mut g, source, 3, PROFILE_APPDATA, w_source)
+    grow_tree(mut g, progdata, 1, PROFILE_MISC, w_progdata)
+    grow_tree(mut g, documents, 3, PROFILE_MISC, w_documents)
+    grow_tree(mut g, pictures, 3, PROFILE_MISC, w_media / 2)
+    grow_tree(mut g, videos, 3, PROFILE_MISC, w_media - w_media / 2)
+    grow_tree(mut g, desktop, 3, PROFILE_MISC, w_public / 2)
+    grow_tree(mut g, public, 2, PROFILE_MISC, w_public - w_public / 2)
+    grow_tree(mut g, default_user, 2, PROFILE_MISC, w_misc / 3)
+    grow_tree(mut g, svi, 1, PROFILE_MISC, w_misc / 3)
+    grow_tree(mut g, recycle, 1, PROFILE_MISC, w_misc / 3)
+    grow_tree(mut g, recovery, 1, PROFILE_MISC,
+        w_misc - w_misc / 3 * 3)
+
+    sprinkle(mut g)
+    shuffle_and_number(mut g)
+    g
+}
+
+fn mix(h: u64, v: u64) -> u64 {
+    let x = h ^ v
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+fn summary_checksum(s: MftSummary) -> u64 {
+    let h: u64 = 1469598103934665603
+    h = mix(h, s.files)
+    h = mix(h, s.unique_files)
+    h = mix(h, s.dirs)
+    h = mix(h, s.skipped)
+    h = mix(h, s.symlinks)
+    h = mix(h, s.reparse_leaves)
+    h = mix(h, s.cloud_placeholders)
+    h = mix(h, s.zero_byte_files)
+    h = mix(h, s.hardlink_aliases)
+    h = mix(h, s.apparent_bytes)
+    h = mix(h, s.unique_bytes)
+    h = mix(h, s.apparent_allocated)
+    h = mix(h, s.unique_allocated)
+    h = mix(h, s.dir_allocated)
+    h = mix(h, s.records_seen)
+    h = mix(h, s.attr_list_records)
+    for entry in s.largest {
+        h = mix(h, entry.size)
+        h = mix(h, entry.allocated)
+        h = mix(h, std.bytes.of_str(entry.path).len())
+    }
+    for folder in s.top_folders {
+        h = mix(h, folder.size)
+        h = mix(h, folder.files)
+        h = mix(h, folder.allocated)
+        h = mix(h, std.bytes.of_str(folder.path).len())
+    }
+    h
+}
+
+fn run_scenario(records: Vec<MftRecord>, scenario: str, top_n: u64) -> (str, bool) needs { std.sys.Clock } {
+    let clone_timer = std.time.Timer.start()
+    let input = records.clone()
+    let clone_us = clone_timer.elapsed_ns() / 1000
+    let timer = std.time.Timer.start()
+    let s = if scenario == "downloads" {
+        mft_build(input, ["Users", "Zefi", "Downloads"],
+            "C:\\Users\\Zefi\\Downloads", top_n)
+    } else {
+        mft_build(input, [], "C:\\", top_n)
+    }
+    let build_us = timer.elapsed_ns() / 1000
+    let ok_text = if s.ok { "true" } else { "false" }
+    let largest_top = if s.largest.len() > 0 { s.largest[0].size } else { 0 }
+    let folder_top = if s.top_folders.len() > 0 { s.top_folders[0].size } else { 0 }
+    let folder_top_files = if s.top_folders.len() > 0 { s.top_folders[0].files } else { 0 }
+    let line = "{\"kind\":\"scenario\",\"scenario\":\"$scenario\","
+    line.push("\"build_us\":$build_us,\"clone_us\":$clone_us,\"ok\":$ok_text,")
+    line.push("\"files\":${s.files},\"unique_files\":${s.unique_files},")
+    line.push("\"dirs\":${s.dirs},\"skipped\":${s.skipped},")
+    line.push("\"symlinks\":${s.symlinks},\"reparse_leaves\":${s.reparse_leaves},")
+    line.push("\"cloud_placeholders\":${s.cloud_placeholders},")
+    line.push("\"zero_byte_files\":${s.zero_byte_files},")
+    line.push("\"hardlink_aliases\":${s.hardlink_aliases},")
+    line.push("\"apparent_bytes\":${s.apparent_bytes},")
+    line.push("\"unique_bytes\":${s.unique_bytes},")
+    line.push("\"apparent_allocated\":${s.apparent_allocated},")
+    line.push("\"unique_allocated\":${s.unique_allocated},")
+    line.push("\"dir_allocated\":${s.dir_allocated},")
+    line.push("\"records_seen\":${s.records_seen},")
+    line.push("\"attr_list_records\":${s.attr_list_records},")
+    line.push("\"largest_top\":$largest_top,\"folder_top\":$folder_top,")
+    line.push("\"folder_top_files\":$folder_top_files,")
+    line.push("\"checksum\":${summary_checksum(s)}}\n")
+    (line, s.ok)
+}
+
+fn shape_line(g: Gen, gen_us: u64) -> str {
+    let hist = ""
+    let i: u64 = 0
+    while i < g.depth_hist.len() {
+        if i > 0 {
+            hist.push(",")
+        }
+        hist.push("${g.depth_hist[i]}")
+        i = i + 1
+    }
+    let line = "{\"kind\":\"shape\",\"records\":${g.records.len()},"
+    line.push("\"gen_us\":$gen_us,\"dirs\":${g.dirs},\"files\":${g.files},")
+    line.push("\"downloads_descendants\":${g.downloads_descendants},")
+    line.push("\"names\":${g.names},\"dos_aliases\":${g.dos_aliases},")
+    line.push("\"hardlinks\":${g.hardlinks},\"reparse\":${g.reparse},")
+    line.push("\"zero_byte\":${g.zero_byte},\"max_depth\":${g.max_depth},")
+    line.push("\"depth_hist\":[$hist],")
+    line.push("\"logical_sum\":${g.logical_sum},")
+    line.push("\"allocated_sum\":${g.allocated_sum}}\n")
+    line
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let total: u64 = 740000
+        let downloads: u64 = 33216
+        let seed: u64 = 0
+        let top_n: u64 = 30
+        let scenario = "both"
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--total" && i + 1 < args.len() {
+                total = std.num.parse_u64(args[i + 1]) ?? total
+                i = i + 1
+            } else if args[i] == "--downloads" && i + 1 < args.len() {
+                downloads = std.num.parse_u64(args[i + 1]) ?? downloads
+                i = i + 1
+            } else if args[i] == "--seed" && i + 1 < args.len() {
+                seed = std.num.parse_u64(args[i + 1]) ?? seed
+                i = i + 1
+            } else if args[i] == "--top" && i + 1 < args.len() {
+                top_n = std.num.parse_u64(args[i + 1]) ?? top_n
+                i = i + 1
+            } else if args[i] == "--scenario" && i + 1 < args.len() {
+                scenario = args[i + 1].clone()
+                i = i + 1
+            } else {
+                std.sys.Stdio.write_err_bytes(
+                    "usage: mft-bench-bin [--total N] [--downloads N] [--seed N] [--top N] [--scenario volume|downloads|both]\n")?
+                return 2
+            }
+            i = i + 1
+        }
+        if scenario != "volume" && scenario != "downloads" && scenario != "both" {
+            std.sys.Stdio.write_err_bytes("bad --scenario: $scenario\n")?
+            return 2
+        }
+        let gen_timer = std.time.Timer.start()
+        let g = generate(total, downloads, seed)
+        let gen_us = gen_timer.elapsed_ns() / 1000
+        std.sys.Stdio.write_out(shape_line(g, gen_us))?
+        let all_ok = true
+        if scenario == "volume" || scenario == "both" {
+            let (line, ok) = run_scenario(g.records, "volume", top_n)
+            std.sys.Stdio.write_out(line)?
+            if !ok { all_ok = false }
+        }
+        if scenario == "downloads" || scenario == "both" {
+            let (line, ok) = run_scenario(g.records, "downloads", top_n)
+            std.sys.Stdio.write_out(line)?
+            if !ok { all_ok = false }
+        }
+        if all_ok { 0 } else { 1 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: shape exactness + determinism at small scale (the copied
+// mft.blood brings its own 21 tests along).
+// ---------------------------------------------------------------------------
+
+test "generator hits exact total and downloads quota" {
+    let g = generate(5000, 800, 0)
+    assert g.records.len() == 5000
+    assert g.downloads_descendants == 800
+    assert g.dirs + g.files + 16 == 5000
+    assert g.max_depth >= 6
+    // Record numbers are MFT indices after the shuffle.
+    let i: u64 = 0
+    while i < g.records.len() {
+        assert g.records[i].record_number == i
+        i = i + 1
+    }
+}
+
+test "generator is deterministic and build checksum stable" {
+    let a = generate(20000, 3000, 0)
+    let b = generate(20000, 3000, 0)
+    let sa = mft_build(a.records, [], "C:\\", 30)
+    let sb = mft_build(b.records, [], "C:\\", 30)
+    assert sa.ok && sb.ok
+    assert summary_checksum(sa) == summary_checksum(sb)
+    assert sa.files > 10000
+    let dl = mft_build(generate(20000, 3000, 0).records,
+        ["Users", "Zefi", "Downloads"], "C:\\Users\\Zefi\\Downloads", 30)
+    assert dl.ok
+    // Downloads descendants = files + dirs + reparse leaves in subtree
+    // (hardlink aliases from outside may add a handful of file links).
+    assert dl.files + dl.dirs + dl.reparse_leaves >= 2900
+    assert dl.files + dl.dirs + dl.reparse_leaves <= 3100
+}

@@ -1,0 +1,22 @@
+namespace mftbench
+
+// Copied field-for-field from app/walk.blood (WalkEntry / WalkDirTotal):
+// app/mft.blood references these sibling types, so the verbatim copy in
+// mft.blood needs them in this package's namespace. If the
+// walk types change, update this file to match (bench/mft_bench.py
+// --check-sync only guards mft.blood itself).
+
+pub struct WalkEntry {
+    pub path: str
+    pub size: u64
+    pub allocated: u64 = 0
+    pub reparse_tag: u32 = 0
+    pub age_days: i64 = -1
+}
+
+pub struct WalkDirTotal {
+    pub path: str
+    pub size: u64
+    pub files: u64
+    pub allocated: u64 = 0
+}

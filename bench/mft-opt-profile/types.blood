@@ -1,0 +1,19 @@
+namespace faisladisk
+
+// Stand-ins for walk.blood types mft.blood references (field-identical),
+// so the bench package needs only app/mft.blood copied in beside these.
+
+pub struct WalkEntry {
+    pub path: str
+    pub size: u64
+    pub allocated: u64 = 0
+    pub reparse_tag: u32 = 0
+    pub age_days: i64 = -1
+}
+
+pub struct WalkDirTotal {
+    pub path: str
+    pub size: u64
+    pub files: u64
+    pub allocated: u64 = 0
+}

@@ -1,0 +1,114 @@
+{
+  "schema": "faisladisk-mft-bench/1",
+  "timestamp_utc": "2026-12-28T20:44:59.538877+00:00",
+  "app_mft_sha256": "fb30749a86e0c30fcf632febf221c1b90a40fbccd2e35b32757ef59466a04d99",
+  "params": {
+    "total": 740000,
+    "downloads": 33216,
+    "seed": 0,
+    "top": 30,
+    "scenario": "both",
+    "runs": 7,
+    "warmup": 1
+  },
+  "environment": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu_count": 4,
+    "loadavg": [
+      3.32,
+      2.27,
+      1.25
+    ]
+  },
+  "peak_child_rss_mb": 640.1,
+  "current": {
+    "label": "current",
+    "binary": "/home/hatch/workspace/faisladisk/spikes/mft-bench/mft-bench-bin",
+    "shape": {
+      "kind": "shape",
+      "records": 740000,
+      "gen_us": 1506353,
+      "dirs": 88053,
+      "files": 651931,
+      "downloads_descendants": 33216,
+      "names": 905168,
+      "dos_aliases": 162579,
+      "hardlinks": 2605,
+      "reparse": 973,
+      "zero_byte": 32807,
+      "max_depth": 14,
+      "depth_hist": [
+        0,
+        8,
+        274,
+        1951,
+        10980,
+        41804,
+        98744,
+        154766,
+        174974,
+        131964,
+        77140,
+        27984,
+        11160,
+        5509,
+        2726
+      ],
+      "logical_sum": 248240101769,
+      "allocated_sum": 243739705344
+    },
+    "scenarios": {
+      "volume": {
+        "runs": 7,
+        "median_ms": 4736.525,
+        "min_ms": 4040.842,
+        "max_ms": 6571.704,
+        "range_ms": 2530.862,
+        "mean_ms": 5037.775,
+        "runs_ms": [
+          5018.89,
+          6402.288,
+          4736.525,
+          6571.704,
+          4221.827,
+          4040.842,
+          4272.346
+        ],
+        "records_per_sec": 156233,
+        "checksum": 17069653283289040080,
+        "files": 652168,
+        "dirs": 88053,
+        "skipped": 1430
+      },
+      "downloads": {
+        "runs": 7,
+        "median_ms": 400.146,
+        "min_ms": 373.578,
+        "max_ms": 628.782,
+        "range_ms": 255.204,
+        "mean_ms": 439.125,
+        "runs_ms": [
+          422.203,
+          398.213,
+          400.146,
+          628.782,
+          466.155,
+          373.578,
+          384.795
+        ],
+        "records_per_sec": 1849325,
+        "checksum": 3471797572169405037,
+        "files": 28545,
+        "dirs": 4723,
+        "skipped": 1430
+      }
+    },
+    "gen_median_ms": 1645.764,
+    "clone_median_ms": {
+      "volume": 381.521,
+      "downloads": 334.006
+    },
+    "wall_median_s": 7.563
+  }
+}

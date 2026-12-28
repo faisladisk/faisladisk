@@ -1,0 +1,5 @@
+Package {
+    name: "faisladisk"
+    version: "0.1.0"
+    entry: "faisladisk.main"
+}

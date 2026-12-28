@@ -1,0 +1,413 @@
+namespace faisladisk
+
+// Synthetic MFT optimisation bench (Lane A profiling, 2026-12-29).
+// Models the live N4200 run: 740,864 records received, Downloads
+// subtree 33,236 items / ~7 GiB, skipped 9,181.
+// Composition (all-live upper bound; kept-record count on the real
+// volume is unknown because main.blood drops empty/not-in-use):
+//   16 metadata (root 5) + Downloads + 3 top dirs
+//   subtree: 3,000 dirs + 30,236 files = 33,236 items
+//   rest:    57,000 dirs + 650,608 files (first 9,181 = kept skips,
+//            ok=false, no names/streams, as the parser returns them)
+//   total records = 740,864; dirs 60,004 (8.1%); DOS alias second
+//   name on every 3rd file; 1 stream per live record (as parsed).
+// Parent of each dir = uniform earlier dir in its forest, file parent
+// = uniform dir: expected dir depth ~ harmonic, i.e. deeper than a
+// typical Windows volume -- ancestor costs here are an upper bound.
+// Assemble: copy app/mft.blood into this dir (or a scratch copy of
+// it), then `blood build --release -o /tmp/mftbench-bin && run`.
+// Generation is untimed per phase (reported separately).
+
+struct Rng {
+    state: u64 = 1234567
+}
+
+fn rnd(mut r: Rng, n: u64) -> u64 {
+    r.state = (r.state * 48271) % 2147483647
+    if n == 0 { return 0 }
+    r.state % n
+}
+
+fn bench_name(parent: u64, text: str, ns: u32) -> MftName {
+    MftName {
+        name_utf16: std.utf16.utf8_to_utf16(text),
+        parent_record: parent,
+        ns: ns, dos_flags: 0u32, reparse_tag: 0u32,
+    }
+}
+
+fn bench_dir(record: u64, parent: u64, text: str) -> MftRecord {
+    MftRecord {
+        record_number: record, is_directory: true, total_allocated: 4096,
+        names: [bench_name(parent, text, 1u32)],
+        streams: [MftStream {
+            attr_type: 0xA0u32,
+            name_utf16: std.utf16.utf8_to_utf16("$$I30"),
+            resident: false, allocated: 4096, real: 4096,
+            lowest_vcn: 0, flags: 0u32, run_count: 1, sparse_runs: 0,
+        }],
+    }
+}
+
+fn bench_file(mut r: Rng, record: u64, parent: u64, idx: u64) -> MftRecord {
+    let logical = rnd(mut r, 466944)
+    let allocated = (logical + 4095) / 4096 * 4096
+    let rec = MftRecord {
+        record_number: record, total_logical: logical,
+        total_allocated: allocated,
+        names: [bench_name(parent, "file_${idx}_document.dat", 1u32)],
+        streams: [MftStream {
+            attr_type: 0x80u32, name_utf16: [], resident: false,
+            allocated: allocated, real: logical,
+            lowest_vcn: 0, flags: 0u32, run_count: 1, sparse_runs: 0,
+        }],
+    }
+    if idx % 3 == 0 {
+        rec.names.push(bench_name(parent, "FILE${idx}~1.DAT", 2u32))
+    }
+    rec
+}
+
+// subtree_only=false: full 740,864-record volume.
+// subtree_only=true: root + Downloads + its 33,236 items only.
+fn gen_records(subtree_only: bool, deep: bool) -> Vec<MftRecord> {
+    let r = Rng {}
+    let records: Vec<MftRecord> = []
+    let m: u64 = 0
+    while m < 16 {
+        if m == 5 {
+            records.push(MftRecord {
+                record_number: 5, is_directory: true, total_allocated: 4096,
+                names: [bench_name(5, ".", 1u32)],
+            })
+        } else {
+            records.push(MftRecord {
+                record_number: m, total_logical: 9999,
+                names: [bench_name(5, "$$meta$m", 1u32)],
+            })
+        }
+        m = m + 1
+    }
+    records.push(bench_dir(100, 5, "Downloads"))
+    if !subtree_only {
+        records.push(bench_dir(200, 5, "Users"))
+        records.push(bench_dir(201, 5, "Windows"))
+        records.push(bench_dir(202, 5, "Program Files"))
+    }
+    // Subtree dirs 1000..3999, files 100000..130235.
+    let d: u64 = 0
+    while d < 3000 {
+        let parent = if d == 0 { 100 }
+            else if deep { 1000 + rnd(mut r, d) }
+            else { 1000 + (d - 1) / 8 }
+        records.push(bench_dir(1000 + d, parent, "folder_${d}_downloads"))
+        d = d + 1
+    }
+    // Rest-of-volume dirs 10000..66999.
+    if !subtree_only {
+        d = 0
+        while d < 57000 {
+            let parent = if d == 0 { 201 }
+                else if deep { 10000 + rnd(mut r, d) }
+                else { 10000 + (d - 1) / 8 }
+            records.push(bench_dir(10000 + d, parent, "folder_${d}_system"))
+            d = d + 1
+        }
+    }
+    let f: u64 = 0
+    while f < 30236 {
+        let parent = if f % 10 == 0 { 100 } else { 1000 + rnd(mut r, 3000) }
+        records.push(bench_file(mut r, 100000 + f, parent, f))
+        f = f + 1
+    }
+    if !subtree_only {
+        f = 0
+        while f < 650608 {
+            if f < 9181 {
+                records.push(MftRecord {
+                    ok: false, skip: 6u32, record_number: 200000 + f,
+                })
+            } else {
+                let parent = 10000 + rnd(mut r, 57000)
+                records.push(bench_file(mut r, 200000 + f, parent, f))
+            }
+            f = f + 1
+        }
+    }
+    records
+}
+
+fn report(label: str, ms: u64, detail: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$label ms=$ms $detail")
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        // ---- generation (untimed baseline) ----
+        let t = std.time.Timer.start()
+        let records = gen_records(false, true)
+        report("gen_volume", t.elapsed_ms(), "records=${records.len()}")
+
+        // ---- micro: records[i] access, 3 passes ----
+        t = std.time.Timer.start()
+        let acc: u64 = 0
+        let pass: u64 = 0
+        while pass < 3 {
+            let i: u64 = 0
+            while i < records.len() {
+                let rec = records[i]
+                acc = acc + rec.total_logical + rec.names.len()
+                i = i + 1
+            }
+            pass = pass + 1
+        }
+        report("record_access_x3", t.elapsed_ms(), "acc=$acc")
+
+        // ---- micro: utf16 decode every canonical+alias name ----
+        t = std.time.Timer.start()
+        let chars: u64 = 0
+        let i: u64 = 0
+        while i < records.len() {
+            let rec = records[i]
+            let n: u64 = 0
+            while n < rec.names.len() {
+                let s = std.utf16.utf16_to_utf8_lossy(rec.names[n].name_utf16.clone())
+                chars = chars + s.len()
+                n = n + 1
+            }
+            i = i + 1
+        }
+        report("utf16_decode_all_names", t.elapsed_ms(), "chars=$chars")
+
+        // ---- micro: Map insert + get_cloned, 740,864 keys ----
+        t = std.time.Timer.start()
+        let map = std.Map.new<u64, u64>()
+        i = 0
+        while i < records.len() {
+            map.insert(records[i].record_number, i)
+            i = i + 1
+        }
+        let ins_ms = t.elapsed_ms()
+        t = std.time.Timer.start()
+        let hit: u64 = 0
+        i = 0
+        while i < records.len() {
+            match map.get_cloned(records[i].record_number) {
+                .Some(v) => { hit = hit + v }
+                .None => {}
+            }
+            i = i + 1
+        }
+        report("map_insert_740k", ins_ms, "")
+        report("map_get_cloned_740k", t.elapsed_ms(), "hit=$hit")
+
+        // ---- clone whole records vec (main.blood clone pattern) ----
+        t = std.time.Timer.start()
+        let cloned = records.clone()
+        report("records_clone", t.elapsed_ms(), "n=${cloned.len()}")
+
+        // ---- merge_extensions (no extensions: 2 passes + Map) ----
+        let merge_in = cloned
+        t = std.time.Timer.start()
+        let unresolved = mft_merge_extensions(mut merge_in)
+        report("merge_extensions_noext", t.elapsed_ms(),
+            "unresolved=$unresolved n=${merge_in.len()}")
+
+        // ---- build: missing root (pass1 + 2 resolve scans only) ----
+        let miss_in = records.clone()
+        t = std.time.Timer.start()
+        let miss = mft_build(miss_in, ["NopeMissing"], "D:\\NopeMissing", 10)
+        report("build_missing_root", t.elapsed_ms(),
+            "ok=${miss.ok} skipped=${miss.skipped}")
+
+        // ---- build: Downloads subtree from full volume ----
+        t = std.time.Timer.start()
+        let sub = mft_build(records, ["Downloads"], "D:\\Downloads", 10)
+        report("build_subtree_from_volume", t.elapsed_ms(),
+            "ok=${sub.ok} files=${sub.files} dirs=${sub.dirs} skipped=${sub.skipped} unique_bytes=${sub.unique_bytes} largest=${sub.largest.len()} top=${sub.top_folders.len()}")
+
+        // ---- build: volume root (ancestor accumulation at scale) ----
+        let vol_records = gen_records(false, true)
+        t = std.time.Timer.start()
+        let vol = mft_build(vol_records, [], "D:\\", 10)
+        report("build_volume_root", t.elapsed_ms(),
+            "ok=${vol.ok} files=${vol.files} dirs=${vol.dirs} skipped=${vol.skipped} unique_bytes=${vol.unique_bytes}")
+
+        // ---- build: subtree records only (ideal pruned input) ----
+        let only = gen_records(true, true)
+        let only_n = only.len()
+        t = std.time.Timer.start()
+        let only_s = mft_build(only, ["Downloads"], "D:\\Downloads", 10)
+        report("build_subtree_only", t.elapsed_ms(),
+            "n=$only_n ok=${only_s.ok} files=${only_s.files} dirs=${only_s.dirs} unique_bytes=${only_s.unique_bytes}")
+
+        // ---- realistic-depth (8-ary) volume builds ----
+        let vol8 = gen_records(false, false)
+        t = std.time.Timer.start()
+        let vol8_s = mft_build(vol8, [], "D:\\", 10)
+        report("build_volume_root_8ary", t.elapsed_ms(),
+            "ok=${vol8_s.ok} files=${vol8_s.files} dirs=${vol8_s.dirs}")
+        let sub8 = gen_records(false, false)
+        t = std.time.Timer.start()
+        let sub8_s = mft_build(sub8, ["Downloads"], "D:\\Downloads", 10)
+        report("build_subtree_from_volume_8ary", t.elapsed_ms(),
+            "ok=${sub8_s.ok} files=${sub8_s.files} dirs=${sub8_s.dirs}")
+
+        // ---- micro: sort 671k largest entries (volume-root shape) ----
+        let entries: Vec<WalkEntry> = []
+        i = 0
+        while i < 671663 {
+            entries.push(WalkEntry {
+                path: "D:\\folder_${i}\\file_${i}_document.dat",
+                size: (i * 2654435761) % 466944, allocated: 4096,
+            })
+            i = i + 1
+        }
+        t = std.time.Timer.start()
+        entries.sort_by { (a: WalkEntry, b2: WalkEntry) -> std.Ordering =>
+            match b2.size.cmp(a.size) {
+                .Equal => a.path.cmp(b2.path),
+                other => other,
+            }
+        }
+        report("sort_largest_671k", t.elapsed_ms(), "top=${entries[0].size}")
+
+        // ---- micro: main.blood pattern, push(rec.clone()) x740k ----
+        let src = gen_records(false, false)
+        t = std.time.Timer.start()
+        let dst: Vec<MftRecord> = []
+        for rec in src {
+            dst.push(rec.clone())
+        }
+        report("push_clone_each_740k", t.elapsed_ms(), "n=${dst.len()}")
+
+        // ---- parse: 4 MiB chunk x181 = 741,376 records ----
+        // Valid file record template via mft.blood's own test builder.
+        let name_attr = mft_t_resident_attr(0x30u32,
+            mft_t_filename_value(5, 1u32,
+                std.utf16.utf8_to_utf16("file_123456_document.dat"),
+                0x20u32, 0u32))
+        let data_attr = mft_t_nonres_data(8192, 5000, [0x11u8, 0x02u8, 100u8, 0u8])
+        let valid = mft_t_make_record(1u32, 1u32, [name_attr.clone(), data_attr.clone()])
+        let deleted = mft_t_make_record(0u32, 1u32, [name_attr.clone(), data_attr.clone()])
+        let kinds: Vec<Vec<u8>> = [valid.clone(), deleted]
+        let k: u64 = 0
+        while k < 3 {
+            let chunk: Vec<u8> = []
+            let rec_i: u64 = 0
+            while rec_i < 4096 {
+                let j: u64 = 0
+                while j < 1024 {
+                    if k < 2 {
+                        chunk.push(kinds[k][j])
+                    } else {
+                        chunk.push(0u8)
+                    }
+                    j = j + 1
+                }
+                rec_i = rec_i + 1
+            }
+            // chunk.clone() per rep mirrors main.blood fast_attempt.
+            t = std.time.Timer.start()
+            let parsed_total: u64 = 0
+            let logical_total: u64 = 0
+            let rep: u64 = 0
+            while rep < 181 {
+                let parsed = mft_parse_chunk(chunk.clone(), 1024, rep * 4096)
+                parsed_total = parsed_total + parsed.len()
+                let q: u64 = 0
+                while q < parsed.len() {
+                    logical_total = logical_total + parsed[q].total_logical
+                    q = q + 1
+                }
+                rep = rep + 1
+            }
+            let label = if k == 0 { "parse_valid_x741k" }
+                else if k == 1 { "parse_deleted_x741k" }
+                else { "parse_zero_x741k" }
+            report(label, t.elapsed_ms(),
+                "parsed=$parsed_total logical=$logical_total")
+            k = k + 1
+        }
+
+        // ---- parse+retain, main.blood fast_attempt pattern ----
+        // chunk.clone() -> parse -> push(rec.clone()) if kept; the
+        // retained vec grows to 741k live records (memory included).
+        let retain_chunk: Vec<u8> = []
+        let ri: u64 = 0
+        while ri < 4096 {
+            let j: u64 = 0
+            while j < 1024 {
+                retain_chunk.push(valid[j])
+                j = j + 1
+            }
+            ri = ri + 1
+        }
+        t = std.time.Timer.start()
+        let retained: Vec<MftRecord> = []
+        let rep2: u64 = 0
+        while rep2 < 181 {
+            let parsed = mft_parse_chunk(retain_chunk.clone(), 1024, rep2 * 4096)
+            for rec in parsed {
+                if rec.ok || (rec.skip != 1u32 && rec.skip != 5u32) {
+                    retained.push(rec.clone())
+                }
+            }
+            rep2 = rep2 + 1
+        }
+        report("parse_retain_clone_x741k", t.elapsed_ms(),
+            "retained=${retained.len()}")
+
+        // ---- wire/parent pattern: 4 byte-push copies of 759 MB ----
+        // parent data.push + wire buf.push + payload.push +
+        // parent_chunk_records push, per 4 MiB chunk.
+        t = std.time.Timer.start()
+        let copied: u64 = 0
+        let rep3: u64 = 0
+        while rep3 < 181 {
+            let stage: Vec<u8> = retain_chunk.clone()
+            let pass_i: u64 = 0
+            while pass_i < 4 {
+                let next: Vec<u8> = []
+                let j: u64 = 0
+                while j < stage.len() {
+                    next.push(stage[j])
+                    j = j + 1
+                }
+                copied = copied + next.len()
+                stage = next
+                pass_i = pass_i + 1
+            }
+            rep3 = rep3 + 1
+        }
+        report("wire_4pass_byte_copy_759MB", t.elapsed_ms(), "copied=$copied")
+
+        // ---- micro: byte-at-a-time push, 64 MiB ----
+        t = std.time.Timer.start()
+        let buf: Vec<u8> = []
+        i = 0
+        while i < 67108864 {
+            buf.push(65u8)
+            i = i + 1
+        }
+        report("byte_push_64MiB", t.elapsed_ms(), "len=${buf.len()}")
+
+        // ---- micro: clone 4 MiB chunk x181 (759 MB memcpy?) ----
+        let chunk4: Vec<u8> = []
+        i = 0
+        while i < 4194304 {
+            chunk4.push(66u8)
+            i = i + 1
+        }
+        t = std.time.Timer.start()
+        let cloned_bytes: u64 = 0
+        let rep: u64 = 0
+        while rep < 181 {
+            let c = chunk4.clone()
+            cloned_bytes = cloned_bytes + c.len()
+            rep = rep + 1
+        }
+        report("chunk_clone_4MiB_x181", t.elapsed_ms(), "bytes=$cloned_bytes")
+    }
+    0u8
+}

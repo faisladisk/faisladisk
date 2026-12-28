@@ -1,0 +1,680 @@
+namespace mftparseopt
+
+// Lane D spike: MFT parser memory. Two parsers over identical synthetic
+// 1024-byte FILE records, identical totals:
+//   legacy = allocation shape of app/mft.blood mft_parse_chunk today
+//            (per-record raw copy + buf copy, Vec per name/stream,
+//            runlist copy, seen-names clone, all records retained).
+//   soa    = streaming proposal: fixup in place on the disposable chunk,
+//            no per-record allocation, names appended once to a UTF-16
+//            arena (DOS aliases truncated back out), streams folded into
+//            allocated/logical during the attr scan (never retained),
+//            record columns SoA indexed by slot, extra names (hardlinks)
+//            in a small overflow link table. Chunk buffer is reused.
+// Run: mft-parse-opt <legacy|soa> <records>
+// Prints parse-only ms, heap alloc/byte deltas (cumulative counters),
+// retained-byte estimate and totals checksum for parity.
+
+const REC: u64 = 1024
+const AT_FILE_NAME: u32 = 0x30u32
+const AT_DATA: u32 = 0x80u32
+const AT_INDEX_ALLOC: u32 = 0xA0u32
+const AT_END: u32 = 0xFFFF_FFFFu32
+const NS_DOS: u32 = 2u32
+
+fn rd16(b: [u8], o: u64) -> u32 { b[o].to_u32() | (b[o + 1].to_u32() << 8u32) }
+fn rd32(b: [u8], o: u64) -> u32 { rd16(b, o) | (rd16(b, o + 2) << 16u32) }
+fn rd64(b: [u8], o: u64) -> u64 {
+    rd32(b, o).to_u64() | (rd32(b, o + 4).to_u64() << 32u64)
+}
+fn put16(mut b: [u8], o: u64, v: u32) {
+    b[o] = (v & 0xFFu32).to_u8(); b[o + 1] = ((v >> 8u32) & 0xFFu32).to_u8()
+}
+fn put32(mut b: [u8], o: u64, v: u32) {
+    put16(mut b, o, v & 0xFFFFu32); put16(mut b, o + 2, (v >> 16u32) & 0xFFFFu32)
+}
+fn put64(mut b: [u8], o: u64, v: u64) {
+    put32(mut b, o, (v & 0xFFFF_FFFFu64).to_u32()); put32(mut b, o + 4, (v >> 32u64).to_u32())
+}
+fn align8(n: u64) -> u64 { (n + 7) / 8 * 8 }
+
+// ---- synthetic records -------------------------------------------------
+// Pattern by index i: i%89==0 empty slot, i%97==0 deleted (not in use),
+// i%16==0 directory, even i gets a DOS alias name, i%7==0 hardlink
+// (second Win32 name, other parent), resident DATA when i%5==0 else
+// non-resident. Name = "document-NNNNNN.docx" (20 units).
+fn synth_record(mut b: [u8], base: u64, i: u64) {
+    let j: u64 = 0
+    while j < REC { b[base + j] = 0u8; j = j + 1 }
+    if i % 89 == 0 { return }
+    b[base] = 0x46u8; b[base + 1] = 0x49u8; b[base + 2] = 0x4Cu8; b[base + 3] = 0x45u8
+    put16(mut b, base + 4, 48u32)
+    put16(mut b, base + 6, 3u32)
+    put16(mut b, base + 16, 1u32)
+    put16(mut b, base + 18, if i % 7 == 0 { 2u32 } else { 1u32 })
+    put16(mut b, base + 20, 56u32)
+    let flags: u32 = if i % 97 == 0 { 0u32 } else if i % 16 == 0 { 3u32 } else { 1u32 }
+    put16(mut b, base + 22, flags)
+    put32(mut b, base + 44, i.to_u32())
+    let pos = base + 56
+    pos = synth_name(mut b, pos, 5 + (i % 64), 1u32, i, false)
+    if i % 2 == 0 { pos = synth_name(mut b, pos, 5 + (i % 64), NS_DOS, i, true) }
+    if i % 7 == 0 { pos = synth_name(mut b, pos, 900 + (i % 32), 1u32, i, false) }
+    if i % 5 == 0 {
+        // resident DATA, 100 bytes
+        let total = align8(24 + 100)
+        put32(mut b, pos, AT_DATA); put32(mut b, pos + 4, total.to_u32())
+        put32(mut b, pos + 16, 100u32); put16(mut b, pos + 20, 24u32)
+        pos = pos + total
+    } else {
+        let total = align8(64 + 4)
+        put32(mut b, pos, if i % 16 == 0 { AT_INDEX_ALLOC } else { AT_DATA })
+        put32(mut b, pos + 4, total.to_u32())
+        b[pos + 8] = 1u8
+        put16(mut b, pos + 32, 64u32)
+        put64(mut b, pos + 40, 8192)
+        put64(mut b, pos + 48, 5000 + (i % 1000))
+        b[pos + 64] = 0x11u8; b[pos + 65] = 2u8; b[pos + 66] = 100u8; b[pos + 67] = 0u8
+        pos = pos + total
+    }
+    put32(mut b, pos, AT_END)
+    put32(mut b, base + 24, (pos + 8 - base).to_u32())
+    put16(mut b, base + 48, 0x1234u32)
+    put16(mut b, base + 50, rd16(b, base + 510))
+    put16(mut b, base + 52, rd16(b, base + 1022))
+    put16(mut b, base + 510, 0x1234u32)
+    put16(mut b, base + 1022, 0x1234u32)
+}
+
+fn synth_name(mut b: [u8], pos: u64, parent: u64, ns: u32, i: u64, dos: bool) -> u64 {
+    let units: u64 = if dos { 12 } else { 20 }
+    let vlen = 66 + units * 2
+    let total = align8(24 + vlen)
+    put32(mut b, pos, AT_FILE_NAME); put32(mut b, pos + 4, total.to_u32())
+    put32(mut b, pos + 16, vlen.to_u32()); put16(mut b, pos + 20, 24u32)
+    let v = pos + 24
+    put64(mut b, v, parent)
+    put32(mut b, v + 56, 0x20u32)
+    b[v + 64] = units.to_u8(); b[v + 65] = ns.to_u8()
+    // "document-" + 6 digits + ".docx"  / DOS: "DOCUME~1.DOC"
+    let stem: Vec<u8> = if dos { [68u8, 79u8, 67u8, 85u8, 77u8, 69u8, 126u8, 49u8, 46u8, 68u8, 79u8, 67u8] }
+        else { [100u8, 111u8, 99u8, 117u8, 109u8, 101u8, 110u8, 116u8, 45u8] }
+    let k: u64 = 0
+    while k < stem.len() { put16(mut b, v + 66 + k * 2, stem[k].to_u32()); k = k + 1 }
+    if !dos {
+        let d: u64 = 0
+        let n = i
+        while d < 6 {
+            put16(mut b, v + 66 + (14 - d) * 2, (48 + (n % 10)).to_u32())
+            n = n / 10; d = d + 1
+        }
+        let ext: Vec<u8> = [46u8, 100u8, 111u8, 99u8, 120u8]
+        let e: u64 = 0
+        while e < 5 { put16(mut b, v + 66 + (15 + e) * 2, ext[e].to_u32()); e = e + 1 }
+    }
+    pos + total
+}
+
+fn synth_chunk(count: u64, first: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(count * REC)
+    let i: u64 = 0
+    while i < count * REC { buf.push(0u8); i = i + 1 }
+    let r: u64 = 0
+    while r < count { synth_record(mut buf, r * REC, first + r); r = r + 1 }
+    buf
+}
+
+// ---- legacy shape (mirrors app/mft.blood allocation-for-allocation) ----
+pub struct LName { pub name_utf16: Vec<u16>, pub parent_record: u64, pub ns: u32, pub dos_flags: u32, pub reparse_tag: u32 }
+pub struct LStream { pub attr_type: u32, pub name_utf16: Vec<u16>, pub resident: bool, pub allocated: u64, pub real: u64, pub lowest_vcn: u64, pub flags: u32, pub run_count: u64, pub sparse_runs: u64 }
+pub struct LRecord {
+    pub ok: bool, pub skip: u32, pub record_number: u64, pub sequence: u32,
+    pub link_count: u32, pub is_directory: bool, pub is_extension: bool,
+    pub base_record: u64, pub has_attr_list: bool, pub names: Vec<LName>,
+    pub streams: Vec<LStream>, pub reparse_tag: u32,
+    pub total_allocated: u64, pub total_logical: u64, pub diagnostics: u64,
+}
+
+fn utf16_at(b: [u8], off: u64, units: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < units {
+        out.push(b[off + i * 2].to_u16() | (b[off + i * 2 + 1].to_u16() << 8u16))
+        i = i + 1
+    }
+    out
+}
+fn names_equal(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() { if a[i] != b[i] { return false }
+        i = i + 1 }
+    true
+}
+fn decode_runlist(data: [u8]) -> (u64, u64, bool) {
+    let pos: u64 = 0
+    let runs: u64 = 0
+    while true {
+        if pos >= data.len() { return (runs, 0, false) }
+        let header = data[pos].to_u64(); pos = pos + 1
+        if header == 0 { return (runs, 0, true) }
+        let len_size = header & 0xFu64
+        let off_size = (header >> 4u64) & 0xFu64
+        if len_size == 0 || len_size > 8 || off_size > 8 { return (runs, 0, false) }
+        if pos + len_size + off_size > data.len() { return (runs, 0, false) }
+        pos = pos + len_size + off_size
+        runs = runs + 1
+    }
+    (runs, 0, false)
+}
+
+fn legacy_parse_record(raw: [u8]) -> LRecord {
+    let rec = LRecord {
+        ok: false, skip: 0u32, record_number: 0, sequence: 0, link_count: 0,
+        is_directory: false, is_extension: false, base_record: 0,
+        has_attr_list: false, names: [], streams: [], reparse_tag: 0u32,
+        total_allocated: 0, total_logical: 0, diagnostics: 0,
+    }
+    let all_zero = true
+    let z: u64 = 0
+    while z < raw.len() { if raw[z] != 0u8 { all_zero = false }
+        z = z + 1 }
+    if all_zero { rec.skip = 1u32; return rec }
+    if raw[0] != 0x46u8 || raw[1] != 0x49u8 || raw[2] != 0x4Cu8 || raw[3] != 0x45u8 {
+        rec.skip = 2u32; return rec
+    }
+    let buf: Vec<u8> = []
+    let c: u64 = 0
+    while c < raw.len() { buf.push(raw[c]); c = c + 1 }
+    // fixup (sector 512)
+    let usa_off = rd16(buf, 4).to_u64()
+    let usa_count = rd16(buf, 6).to_u64()
+    if usa_count != 3 || usa_off + usa_count * 2 > buf.len() { rec.skip = 4u32; return rec }
+    let usn = rd16(buf, usa_off)
+    let s: u64 = 0
+    while s + 1 < usa_count {
+        let tail = (s + 1) * 512 - 2
+        if rd16(buf, tail) != usn { rec.skip = 4u32; return rec }
+        let orig = rd16(buf, usa_off + 2 + s * 2)
+        buf[tail] = (orig & 0xFFu32).to_u8()
+        buf[tail + 1] = ((orig >> 8u32) & 0xFFu32).to_u8()
+        s = s + 1
+    }
+    rec.ok = true
+    rec.sequence = rd16(buf, 16)
+    rec.link_count = rd16(buf, 18)
+    let attrs_off = rd16(buf, 20).to_u64()
+    let flags = rd16(buf, 22)
+    rec.is_directory = flags & 2u32 != 0u32
+    let bytes_used = rd32(buf, 24).to_u64()
+    rec.record_number = rd32(buf, 44).to_u64()
+    if flags & 1u32 == 0u32 { rec.ok = false; rec.skip = 5u32; return rec }
+    let limit = if bytes_used > 0 && bytes_used <= buf.len() { bytes_used } else { buf.len() }
+    let seen_types: Vec<u32> = []
+    let seen_names: Vec<Vec<u16>> = []
+    let pos = attrs_off
+    while pos + 8 <= limit {
+        let atype = rd32(buf, pos)
+        if atype == AT_END { break }
+        let alen = rd32(buf, pos + 4).to_u64()
+        if alen < 16 || alen % 8 != 0 || pos + alen > limit { break }
+        let non_res = buf[pos + 8] != 0u8
+        let name_len = buf[pos + 9].to_u64()
+        let name_off = rd16(buf, pos + 10).to_u64()
+        let aname: Vec<u16> = []
+        if name_len > 0 && name_off + name_len * 2 <= alen {
+            aname = utf16_at(buf, pos + name_off, name_len)
+        }
+        if !non_res {
+            let vlen = rd32(buf, pos + 16).to_u64()
+            let voff = rd16(buf, pos + 20).to_u64()
+            if voff + vlen <= alen {
+                let v = pos + voff
+                if atype == AT_FILE_NAME && vlen >= 66 {
+                    let units = buf[v + 64].to_u64()
+                    let avail = (vlen - 66) / 2
+                    let take = if units < avail { units } else { avail }
+                    rec.names.push(LName {
+                        name_utf16: utf16_at(buf, v + 66, take),
+                        parent_record: rd64(buf, v) & 0x0000_FFFF_FFFF_FFFFu64,
+                        ns: buf[v + 65].to_u32(),
+                        dos_flags: rd32(buf, v + 56),
+                        reparse_tag: rd32(buf, v + 60),
+                    })
+                } else if atype == AT_DATA || atype == AT_INDEX_ALLOC {
+                    rec.streams.push(LStream {
+                        attr_type: atype, name_utf16: aname, resident: true,
+                        allocated: 0, real: vlen, lowest_vcn: 0,
+                        flags: rd16(buf, pos + 12), run_count: 0, sparse_runs: 0,
+                    })
+                }
+            }
+        } else if alen >= 64 {
+            let lowest = rd64(buf, pos + 16)
+            let run_off = rd16(buf, pos + 32).to_u64()
+            let rl: Vec<u8> = []
+            let i: u64 = 0
+            while pos + run_off + i < pos + alen { rl.push(buf[pos + run_off + i]); i = i + 1 }
+            let (runs, sparse, _ok) = decode_runlist(rl)
+            if atype == AT_DATA || atype == AT_INDEX_ALLOC {
+                if lowest == 0 {
+                    seen_types.push(atype)
+                    seen_names.push(aname.clone())
+                }
+                rec.streams.push(LStream {
+                    attr_type: atype, name_utf16: aname, resident: false,
+                    allocated: rd64(buf, pos + 40), real: rd64(buf, pos + 48),
+                    lowest_vcn: lowest, flags: rd16(buf, pos + 12),
+                    run_count: runs, sparse_runs: sparse,
+                })
+            }
+        }
+        pos = pos + alen
+    }
+    let si: u64 = 0
+    while si < rec.streams.len() {
+        let st = rec.streams[si]
+        if !st.resident && st.lowest_vcn == 0
+            && (st.attr_type == AT_DATA || st.attr_type == AT_INDEX_ALLOC) {
+            let dup = false
+            let q: u64 = 0
+            while q < si {
+                let o = rec.streams[q]
+                if o.attr_type == st.attr_type && o.lowest_vcn == 0 && !o.resident
+                    && names_equal(o.name_utf16, st.name_utf16) { dup = true }
+                q = q + 1
+            }
+            if !dup { rec.total_allocated = rec.total_allocated + st.allocated }
+        }
+        if st.attr_type == AT_DATA && st.name_utf16.len() == 0 && st.lowest_vcn == 0
+            && rec.total_logical == 0 {
+            rec.total_logical = st.real
+        }
+        si = si + 1
+    }
+    rec
+}
+
+fn legacy_parse_chunk(buf: Vec<u8>, first: u64) -> Vec<LRecord> {
+    let out: Vec<LRecord> = []
+    let count = buf.len() / REC
+    let i: u64 = 0
+    while i < count {
+        let off = i * REC
+        let raw: Vec<u8> = []
+        let j: u64 = 0
+        while j < REC { raw.push(buf[off + j]); j = j + 1 }
+        let rec = legacy_parse_record(raw)
+        rec.record_number = first + i
+        out.push(rec)
+        i = i + 1
+    }
+    out
+}
+
+// ---- SoA streaming proposal ---------------------------------------------
+// Columns indexed by slot (== record_number - first_record of the scan;
+// production: record_number itself, deleted slots stay as flag=skip).
+// flags bits: 1 ok, 2 dir, 4 extension, 8 attr_list, skip code << 8.
+pub struct Soa {
+    pub parent: Vec<u32>, pub allocated: Vec<u64>, pub logical: Vec<u64>,
+    pub name_off: Vec<u32>, pub name_len: Vec<u16>, pub flags: Vec<u16>,
+    // rare side tables instead of per-record columns: reparse leaves
+    // (slot, tag, file_attributes) and extension records (slot, base)
+    pub rp_slot: Vec<u32>, pub rp_tag: Vec<u32>, pub rp_attrs: Vec<u32>,
+    pub ext_slot: Vec<u32>, pub ext_base: Vec<u32>,
+    pub arena: Vec<u16>,
+    // overflow links (2nd+ canonical name: hardlinks)
+    pub lk_rec: Vec<u32>, pub lk_parent: Vec<u32>,
+    pub lk_off: Vec<u32>, pub lk_len: Vec<u16>,
+    // reusable per-record scratch (capacity retained, truncated per record)
+    pub sc_name_off: Vec<u32>, pub sc_name_len: Vec<u16>,
+    pub sc_parent: Vec<u32>, pub sc_ns: Vec<u32>,
+    pub sc_stream_type: Vec<u32>, pub sc_stream_namepos: Vec<u64>,
+    pub sc_stream_namelen: Vec<u64>,
+    pub records_seen: u64, pub skipped: u64, pub diagnostics: u64,
+}
+
+fn soa_new(hint: u64) -> Soa {
+    let s = Soa {
+        parent: Vec.with_capacity(hint), allocated: Vec.with_capacity(hint),
+        logical: Vec.with_capacity(hint), name_off: Vec.with_capacity(hint),
+        name_len: Vec.with_capacity(hint), flags: Vec.with_capacity(hint),
+        rp_slot: [], rp_tag: [], rp_attrs: [], ext_slot: [], ext_base: [],
+        arena: Vec.with_capacity(hint * 20),
+        lk_rec: [], lk_parent: [], lk_off: [], lk_len: [],
+        sc_name_off: [], sc_name_len: [], sc_parent: [], sc_ns: [],
+        sc_stream_type: [], sc_stream_namepos: [], sc_stream_namelen: [],
+        records_seen: 0, skipped: 0, diagnostics: 0,
+    }
+    s
+}
+
+fn soa_retained(s: Soa) -> u64 {
+    s.parent.len() * 4 + s.allocated.len() * 8 + s.logical.len() * 8
+        + s.name_off.len() * 4 + s.name_len.len() * 2 + s.flags.len() * 2
+        + s.rp_slot.len() * 12 + s.ext_slot.len() * 8
+        + s.arena.len() * 2
+        + s.lk_rec.len() * (4 + 4 + 4 + 2)
+}
+
+// Parse one disposable chunk in place into the columns. The chunk is
+// mutated by fixup and may be dropped/reused by the caller afterwards:
+// nothing in Soa borrows it (names were copied into the arena).
+fn soa_parse_chunk(mut s: Soa, mut buf: [u8], first: u64) {
+    let count = buf.len() / REC
+    let i: u64 = 0
+    while i < count {
+        soa_parse_record(mut s, mut buf, i * REC, first + i)
+        i = i + 1
+    }
+}
+
+fn soa_push_slot(mut s: Soa, flags: u16) {
+    s.parent.push(0u32); s.allocated.push(0); s.logical.push(0)
+    s.name_off.push(0u32); s.name_len.push(0u16); s.flags.push(flags)
+}
+
+fn soa_parse_record(mut s: Soa, mut buf: [u8], base: u64, rec_no: u64) {
+    s.records_seen = s.records_seen + 1
+    // Signature first; full zero scan only when the head is zero (empty
+    // vs bad-sig distinction), not on every record.
+    if buf[base] != 0x46u8 || buf[base + 1] != 0x49u8
+        || buf[base + 2] != 0x4Cu8 || buf[base + 3] != 0x45u8 {
+        let empty = buf[base] == 0u8 && buf[base + 1] == 0u8
+            && buf[base + 2] == 0u8 && buf[base + 3] == 0u8
+        if empty {
+            let z: u64 = 4
+            while z < REC { if buf[base + z] != 0u8 { empty = false }
+            z = z + 1 }
+        }
+        soa_push_slot(mut s, ((if empty { 1u16 } else { 2u16 }) << 8u16))
+        s.skipped = s.skipped + 1
+        return
+    }
+    // Fixup in place on the disposable chunk: zero copies.
+    let usa_off = rd16(buf, base + 4).to_u64()
+    let usa_count = rd16(buf, base + 6).to_u64()
+    if usa_count != 3 || usa_off + usa_count * 2 > REC {
+        soa_push_slot(mut s, 4u16 << 8u16); s.skipped = s.skipped + 1; return
+    }
+    let usn = rd16(buf, base + usa_off)
+    let sec: u64 = 0
+    while sec + 1 < usa_count {
+        let tail = base + (sec + 1) * 512 - 2
+        if rd16(buf, tail) != usn {
+            soa_push_slot(mut s, 4u16 << 8u16); s.skipped = s.skipped + 1; return
+        }
+        let orig = rd16(buf, base + usa_off + 2 + sec * 2)
+        buf[tail] = (orig & 0xFFu32).to_u8()
+        buf[tail + 1] = ((orig >> 8u32) & 0xFFu32).to_u8()
+        sec = sec + 1
+    }
+    let hdr_flags = rd16(buf, base + 22)
+    if hdr_flags & 1u32 == 0u32 {
+        soa_push_slot(mut s, 5u16 << 8u16); s.skipped = s.skipped + 1; return
+    }
+    let slot = s.parent.len()
+    let flags: u16 = 1u16 | if hdr_flags & 2u32 != 0u32 { 2u16 } else { 0u16 }
+    let base_ref = rd64(buf, base + 32)
+    if base_ref != 0 { flags = flags | 4u16 }
+    soa_push_slot(mut s, flags)
+    if base_ref != 0 {
+        s.ext_slot.push(slot.to_u32())
+        s.ext_base.push((base_ref & 0xFFFF_FFFFu64).to_u32())
+    }
+    let rec_reparse: u32 = 0u32
+    let rec_attrs: u32 = 0u32
+    let attrs_off = rd16(buf, base + 20).to_u64()
+    let bytes_used = rd32(buf, base + 24).to_u64()
+    let limit = if bytes_used > 0 && bytes_used <= REC { bytes_used } else { REC }
+    if attrs_off < 40 || attrs_off >= limit {
+        s.flags[slot] = 6u16 << 8u16; s.skipped = s.skipped + 1; return
+    }
+    // Per-record scratch, reused: name descriptors (arena tentative) and
+    // counted-stream descriptors (name compared in place in the chunk).
+    s.sc_name_off.truncate(0); s.sc_name_len.truncate(0)
+    s.sc_parent.truncate(0); s.sc_ns.truncate(0)
+    s.sc_stream_type.truncate(0); s.sc_stream_namepos.truncate(0)
+    s.sc_stream_namelen.truncate(0)
+    let arena_mark = s.arena.len()
+    let pos = base + attrs_off
+    let end = base + limit
+    while pos + 8 <= end {
+        let atype = rd32(buf, pos)
+        if atype == AT_END { break }
+        let alen = rd32(buf, pos + 4).to_u64()
+        if alen < 16 || alen % 8 != 0 || pos + alen > end {
+            s.diagnostics = s.diagnostics + 1; break
+        }
+        let non_res = buf[pos + 8] != 0u8
+        let aname_len = buf[pos + 9].to_u64()
+        let aname_off = rd16(buf, pos + 10).to_u64()
+        if atype == 0x20u32 {
+            s.flags[slot] = s.flags[slot] | 8u16
+        } else if !non_res {
+            let vlen = rd32(buf, pos + 16).to_u64()
+            let voff = rd16(buf, pos + 20).to_u64()
+            if voff + vlen <= alen {
+                let v = pos + voff
+                if atype == AT_FILE_NAME && vlen >= 66 {
+                    let units = buf[v + 64].to_u64()
+                    let avail = (vlen - 66) / 2
+                    let take = if units < avail { units } else { avail }
+                    let off = s.arena.len()
+                    let k: u64 = 0
+                    while k < take {
+                        s.arena.push(buf[v + 66 + k * 2].to_u16()
+                            | (buf[v + 66 + k * 2 + 1].to_u16() << 8u16))
+                        k = k + 1
+                    }
+                    s.sc_name_off.push(off.to_u32())
+                    s.sc_name_len.push(take.to_u16())
+                    s.sc_parent.push((rd64(buf, v) & 0xFFFF_FFFFu64).to_u32())
+                    s.sc_ns.push(buf[v + 65].to_u32())
+                    rec_attrs = rec_attrs | rd32(buf, v + 56)
+                    if rec_reparse == 0u32 && rd32(buf, v + 56) & 0x400u32 != 0u32 {
+                        rec_reparse = rd32(buf, v + 60)
+                    }
+                } else if atype == 0xC0u32 {
+                    if vlen >= 4 { rec_reparse = rd32(buf, v) }
+                } else if (atype == AT_DATA || atype == AT_INDEX_ALLOC)
+                    && aname_len == 0 && atype == AT_DATA && s.logical[slot] == 0 {
+                    s.logical[slot] = vlen
+                }
+            }
+        } else if alen >= 64 && (atype == AT_DATA || atype == AT_INDEX_ALLOC) {
+            let lowest = rd64(buf, pos + 16)
+            let run_off = rd16(buf, pos + 32).to_u64()
+            if run_off < alen {
+                // Runlist validated in place; no copy. (Droppable entirely
+                // if diagnostics parity is not needed: allocated/real are
+                // in the header, runs are never used by mft_build.)
+                let (_r, _sp, rok) = decode_runlist(buf[pos + run_off..pos + alen])
+                if !rok { s.diagnostics = s.diagnostics + 1 }
+            }
+            if lowest == 0 {
+                // Dedup (type, stream name) against earlier extents,
+                // comparing name bytes in place: no aname/seen clones.
+                let dup = false
+                let q: u64 = 0
+                while q < s.sc_stream_type.len() {
+                    if s.sc_stream_type[q] == atype
+                        && s.sc_stream_namelen[q] == aname_len {
+                        let same = true
+                        let k: u64 = 0
+                        while k < aname_len * 2 {
+                            if buf[s.sc_stream_namepos[q] + k]
+                                != buf[pos + aname_off + k] { same = false }
+                            k = k + 1
+                        }
+                        if same { dup = true }
+                    }
+                    q = q + 1
+                }
+                if dup {
+                    s.diagnostics = s.diagnostics + 1
+                } else {
+                    s.allocated[slot] = s.allocated[slot] + rd64(buf, pos + 40)
+                    s.sc_stream_type.push(atype)
+                    s.sc_stream_namepos.push(pos + aname_off)
+                    s.sc_stream_namelen.push(aname_len)
+                }
+                if atype == AT_DATA && aname_len == 0 && s.logical[slot] == 0 {
+                    s.logical[slot] = rd64(buf, pos + 48)
+                }
+            }
+        }
+        pos = pos + alen
+    }
+    // Commit canonical names: DOS alias dropped when a non-DOS name in
+    // the same parent exists. Dropped names are compacted out of the
+    // arena tail (names of one record are contiguous at the tail).
+    let write = arena_mark
+    let committed: u64 = 0
+    let n: u64 = 0
+    while n < s.sc_name_off.len() {
+        let drop = false
+        if s.sc_ns[n] == NS_DOS {
+            let m: u64 = 0
+            while m < s.sc_name_off.len() {
+                if s.sc_ns[m] != NS_DOS && s.sc_parent[m] == s.sc_parent[n] {
+                    drop = true
+                }
+                m = m + 1
+            }
+        }
+        if !drop {
+            let off = s.sc_name_off[n].to_u64()
+            let len = s.sc_name_len[n].to_u64()
+            if write != off {
+                let k: u64 = 0
+                while k < len { s.arena[write + k] = s.arena[off + k]; k = k + 1 }
+            }
+            if committed == 0 {
+                s.parent[slot] = s.sc_parent[n]
+                s.name_off[slot] = write.to_u32()
+                s.name_len[slot] = len.to_u16()
+            } else {
+                s.lk_rec.push(rec_no.to_u32())
+                s.lk_parent.push(s.sc_parent[n])
+                s.lk_off.push(write.to_u32())
+                s.lk_len.push(len.to_u16())
+            }
+            write = write + len
+            committed = committed + 1
+        }
+        n = n + 1
+    }
+    s.arena.truncate(write)
+    if rec_reparse != 0u32 {
+        s.rp_slot.push(slot.to_u32()); s.rp_tag.push(rec_reparse)
+        s.rp_attrs.push(rec_attrs)
+    }
+}
+
+// ---- bench ---------------------------------------------------------------
+fn totals_legacy(records: Vec<LRecord>) -> (u64, u64, u64, u64) {
+    let ok: u64 = 0; let alloc: u64 = 0; let logical: u64 = 0; let names: u64 = 0
+    for r in records {
+        if r.ok {
+            ok = ok + 1; alloc = alloc + r.total_allocated
+            logical = logical + r.total_logical; names = names + r.names.len()
+        }
+    }
+    (ok, alloc, logical, names)
+}
+fn totals_soa(s: Soa) -> (u64, u64, u64, u64) {
+    let ok: u64 = 0; let alloc: u64 = 0; let logical: u64 = 0; let names: u64 = 0
+    let i: u64 = 0
+    while i < s.parent.len() {
+        if s.flags[i] & 1u16 != 0u16 {
+            ok = ok + 1; alloc = alloc + s.allocated[i]
+            logical = logical + s.logical[i]
+            if s.name_len[i] > 0u16 { names = names + 1 }
+        }
+        i = i + 1
+    }
+    // + overflow links + dropped DOS aliases are not counted in soa;
+    // legacy names include DOS. Parity checksum uses ok/alloc/logical.
+    (ok, alloc, logical, names + s.lk_rec.len())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("usage: mft-parse-opt <legacy|soa> <records>")
+            return 2
+        }
+        let mode = args[0]
+        let n = std.text.parse_u64(args[1]) ?? 100000
+        std.sys.Stdio.eprintln("sizes: LRecord=${std.mem.size_of<LRecord>()} LName=${std.mem.size_of<LName>()} LStream=${std.mem.size_of<LStream>()} Vec=${std.mem.size_of<Vec<u16>>()} str=${std.mem.size_of<str>()}")
+        if mode == "legacy" {
+            // Caller retains every chunk (parent.blood today); here one
+            // big retained buffer, cloned per chunk like main.blood.
+            let chunk = synth_chunk(n, 0)
+            let a0 = std.perf.heap_allocs(); let b0 = std.perf.heap_bytes()
+            let timer = std.time.Timer.start()
+            let records = legacy_parse_chunk(chunk.clone(), 0)
+            let ms = timer.elapsed_ms()
+            let (ok, alloc, logical, names) = totals_legacy(records)
+            let retained = records.len() * std.mem.size_of<LRecord>()
+            std.sys.Stdio.eprintln("legacy n=$n ms=$ms allocs=${std.perf.heap_allocs() - a0} heap_bytes=${std.perf.heap_bytes() - b0} retained_structs>=$retained ok=$ok alloc=$alloc logical=$logical names=$names")
+        } else {
+            // Streaming: 4096-record chunks, buffer reused, parse-only time.
+            let s = soa_new(n)
+            let allocs: u64 = 0; let heap: u64 = 0
+            let ms: u64 = 0
+            let done: u64 = 0
+            while done < n {
+                let take = if n - done > 4096 { 4096 } else { n - done }
+                let chunk = synth_chunk(take, done)
+                let a0 = std.perf.heap_allocs(); let b0 = std.perf.heap_bytes()
+                let timer = std.time.Timer.start()
+                soa_parse_chunk(mut s, mut chunk, done)
+                ms = ms + timer.elapsed_ms()
+                allocs = allocs + (std.perf.heap_allocs() - a0)
+                heap = heap + (std.perf.heap_bytes() - b0)
+                done = done + take
+            }
+            let (ok, alloc, logical, names) = totals_soa(s)
+            std.sys.Stdio.eprintln("soa n=$n ms=$ms allocs=$allocs heap_bytes=$heap retained=${soa_retained(s)} arena_units=${s.arena.len()} overflow_links=${s.lk_rec.len()} ok=$ok alloc=$alloc logical=$logical canon_names=$names")
+        }
+        0
+    }
+}
+
+test "legacy and soa totals agree, DOS dropped in soa" {
+    let chunk = synth_chunk(2000, 0)
+    let records = legacy_parse_chunk(chunk.clone(), 0)
+    let (ok1, alloc1, logical1, _n1) = totals_legacy(records)
+    let s = soa_new(2000)
+    soa_parse_chunk(mut s, mut chunk, 0)
+    let (ok2, alloc2, logical2, canon) = totals_soa(s)
+    assert ok1 == ok2
+    assert alloc1 == alloc2
+    assert logical1 == logical2
+    assert s.records_seen == 2000
+    // canonical names = ok records (1 primary each) + hardlink overflow
+    assert canon == ok2 + s.lk_rec.len()
+    assert s.lk_rec.len() > 0
+}
+
+test "soa chunked streaming equals single chunk" {
+    let s1 = soa_new(3000)
+    let whole = synth_chunk(3000, 0)
+    soa_parse_chunk(mut s1, mut whole, 0)
+    let s2 = soa_new(3000)
+    let done: u64 = 0
+    while done < 3000 {
+        let take = if 3000 - done > 512 { 512 } else { 3000 - done }
+        let chunk = synth_chunk(take, done)
+        soa_parse_chunk(mut s2, mut chunk, done)
+        done = done + take
+    }
+    assert totals_soa(s1).0 == totals_soa(s2).0
+    assert totals_soa(s1).1 == totals_soa(s2).1
+    assert s1.arena.len() == s2.arena.len()
+    assert s1.lk_rec.len() == s2.lk_rec.len()
+}

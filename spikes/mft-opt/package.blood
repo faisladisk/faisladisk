@@ -1,0 +1,5 @@
+Package {
+    name: "mft-opt"
+    version: "0.1.0"
+    entry: "mftopt.main"
+}

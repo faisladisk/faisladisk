@@ -102,3 +102,14 @@ Notes: on Windows the harness cannot read child peak RSS (reported `null`);
 take peak private bytes from FaislaDisk `--bench` JSON / Task Manager
 sampling and record it in the receipt note. Exit code 1 from the harness
 means at least one run failed — investigate before publishing anything.
+
+## MFT build micro-bench (synthetic, Linux)
+
+`bench/mft_bench.py` times `app/mft.blood`'s `mft_build` (synced
+verbatim into `spikes/mft-bench/`, checksum-parity checked) on a
+deterministic synthetic 740k-record volume with a 33,216-item
+Downloads subtree: volume-root and Downloads-subtree scenarios,
+median/min/range, ABBA `--compare-bin` for before/after in one
+session. It ranks MFT optimisation changes only — no parse/IO cost,
+no N4200 prediction, no claim without the parity gate above.
+See `spikes/mft-bench/README.md`.

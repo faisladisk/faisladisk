@@ -1,0 +1,1719 @@
+namespace mftsubtree
+
+// FaislaDisk MFT optimisation Lane C — subtree filter + deferred paths.
+//
+// Problem (N4200 receipt): `scan D:\Downloads --fast` took 67.659 s over
+// 740,864 whole-volume $MFT records although only the Downloads subtree
+// (~33k items) is reported. app/mft.blood mft_build currently, for a
+// subtree scan:
+//   1. resolves the root by scanning ALL records (index map lookup per
+//      record) once per path component, twice when case differs;
+//   2. decodes the UTF-16 name and builds an MftLink for EVERY canonical
+//      name on the volume, in- or out-of-subtree;
+//   3. resolves every directory's parent chain (path strings for in-tree
+//      dirs) and walks every link, map lookup per link;
+//   4. builds a full path string for EVERY in-subtree file, sorts all of
+//      them, then truncates to top_n (default 10);
+//   5. builds a WalkDirTotal + cloned path for every in-subtree folder,
+//      sorts all, truncates to top_n;
+//   6. accumulates each file up its ancestor chain through 3 hash maps
+//      (size/files/allocated get+insert per ancestor).
+//
+// This spike prototypes the replacement shape and differential-tests it
+// against a faithful copy of the current algorithm (`naive_build`):
+//
+//   A. Dense arrays indexed by record_number (MFT record numbers are
+//      positions in $MFT, so this is a SoA index, no hashing): index,
+//      primary parent, state, depth, seen, folder totals. Eligibility
+//      guard + fallback when record numbers are sparse/absurd.
+//   B. Root resolution scans only directory links collected in pass 1
+//      (dirs are the minority); a full-record scan happens only on the
+//      error path (final component is a file / missing) to preserve
+//      root_found parity.
+//   C. Directory states (IN / OUTSIDE / ORPHAN / CYCLE) are marked once
+//      by memoised parent-chain walks over directory records only —
+//      no name decoding, no path strings, no children adjacency.
+//      (BFS over a children adjacency would first have to build that
+//      adjacency for every directory on the volume; parent-chain
+//      marking touches each directory once and nothing else.)
+//   D. File/reparse links are gated per canonical name on the parent
+//      directory's dense state byte: OUTSIDE = skip with zero decode /
+//      zero allocation; ORPHAN/CYCLE = skipped++ (parity: current code
+//      counts volume-wide orphan/cycle links in `skipped`); IN = account
+//      totals, still without decoding the name. Hardlinks are gated
+//      per name, so a record with links in and out counts once, inside.
+//   E. Largest / top_folders by size threshold, paths deferred: retain
+//      numeric candidate refs for in-subtree files, find the top_n-th
+//      size, materialise paths only for size > threshold plus the
+//      size == threshold tie group (exact path tie-break semantics).
+//      Folder paths are reconstructed on demand from primary-parent
+//      chains, memoised only for directories actually touched.
+//   F. Reverse-depth folder aggregation: files add to their parent
+//      folder only; in-tree folders roll into their parent deepest
+//      first. O(files + dirs) dense adds instead of
+//      O(files x depth) hash-map ancestor walks.
+//
+// Semantics preserved exactly (differential tests): canonical/DOS-alias
+// rule, "." drop, hardlink apparent/unique, reparse leaves, cloud
+// placeholders, folder totals incl. own+descendant dir allocation, root
+// excluded from top_folders, size-desc/path-asc ordering, system /
+// extension / duplicate / not-ok counting, orphan/cycle skipped counts,
+// root_found vs ok distinction, top_n capped at 1000.
+//
+// NOT addressed here (other lanes): $MFT read + record parse cost for
+// 740,864 records (byte copies, fixup, attribute walk, name/stream Vec
+// allocation, record clone in main.blood). Subtree filtering in
+// mft_build cannot avoid parse cost already paid; it removes the
+// build-side whole-volume decode/link/path/sort work. Pushing the
+// filter into the parser (skip stream/name materialisation for
+// out-of-subtree records) needs the directory-state pass to run on a
+// first lightweight pass — see README.
+
+pub const NS_POSIX: u32 = 0u32
+pub const NS_WIN32: u32 = 1u32
+pub const NS_DOS: u32 = 2u32
+pub const NS_WIN32_DOS: u32 = 3u32
+
+pub const TAG_SYMLINK: u32 = 0xA000_000Cu32
+pub const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000u32
+pub const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000u32
+
+pub const VOLUME_ROOT_RECORD: u64 = 5
+
+const ST_UNKNOWN: u64 = 0
+const ST_IN: u64 = 1
+const ST_OUTSIDE: u64 = 2
+const ST_ORPHAN: u64 = 3
+const ST_CYCLE: u64 = 4
+
+// Mirror of app/mft.blood MftName / MftRecord (fields mft_build reads).
+pub struct SubName {
+    pub parent_record: u64
+    pub ns: u32
+    pub name_utf16: Vec<u16>
+}
+
+pub struct SubRecord {
+    pub record_number: u64
+    pub ok: bool = true
+    pub is_directory: bool = false
+    pub is_extension: bool = false
+    pub has_attr_list: bool = false
+    pub reparse_tag: u32 = 0u32
+    pub attrs: u32 = 0u32
+    pub allocated: u64 = 0
+    pub logical: u64 = 0
+    pub names: Vec<SubName> = []
+}
+
+pub struct SubEntry {
+    pub path: str
+    pub size: u64
+    pub allocated: u64 = 0
+}
+
+pub struct SubDirTotal {
+    pub path: str
+    pub size: u64
+    pub files: u64
+    pub allocated: u64 = 0
+}
+
+// Mirror of app/mft.blood MftSummary.
+pub struct SubSummary {
+    pub root: str
+    pub ok: bool
+    pub files: u64 = 0
+    pub unique_files: u64 = 0
+    pub dirs: u64 = 0
+    pub symlinks: u64 = 0
+    pub skipped: u64 = 0
+    pub zero_byte_files: u64 = 0
+    pub hardlink_aliases: u64 = 0
+    pub apparent_bytes: u64 = 0
+    pub unique_bytes: u64 = 0
+    pub largest: Vec<SubEntry> = []
+    pub top_folders: Vec<SubDirTotal> = []
+    pub apparent_allocated: u64 = 0
+    pub unique_allocated: u64 = 0
+    pub dir_allocated: u64 = 0
+    pub reparse_leaves: u64 = 0
+    pub cloud_placeholders: u64 = 0
+    pub attr_list_records: u64 = 0
+    pub records_seen: u64 = 0
+    pub root_found: bool = false
+}
+
+// Work counters, same definitions in both builders.
+pub struct Counters {
+    pub root_scan_records: u64 = 0   // records/dir-links examined resolving root
+    pub names_decoded: u64 = 0       // utf16_to_utf8_lossy calls
+    pub links_built: u64 = 0         // materialised link structs
+    pub paths_built: u64 = 0         // path strings constructed/cloned for output sets
+    pub dir_paths_built: u64 = 0     // subset: directory paths
+    pub largest_peak: u64 = 0        // peak retained largest candidates
+    pub folder_entries_built: u64 = 0
+    pub accumulate_steps: u64 = 0    // ancestor/rollup iterations
+    pub map_ops: u64 = 0             // hash map get/insert in hot passes (approx)
+    pub tie_group: u64 = 0           // fast only: paths forced by threshold ties
+    pub dense_fallback: u64 = 0      // fast only: 1 = fell back to naive
+    pub dense_bytes: u64 = 0         // fast only: dense array footprint estimate
+}
+
+fn is_dot(name: [u16]) -> bool {
+    name.len() == 1 && name[0] == 0x2Eu16
+}
+
+fn has_non_dos_sibling(rec: SubRecord, parent_record: u64) -> bool {
+    for name in rec.names {
+        if name.ns != NS_DOS && name.parent_record == parent_record && !is_dot(name.name_utf16) {
+            return true
+        }
+    }
+    false
+}
+
+fn name_is_canonical(rec: SubRecord, name: SubName) -> bool {
+    if is_dot(name.name_utf16) {
+        return false
+    }
+    // Single-name records (the overwhelming majority) skip the
+    // sibling scan: a lone DOS name has no Win32 sibling to prefer.
+    if name.ns == NS_DOS && rec.names.len() > 1
+        && has_non_dos_sibling(rec, name.parent_record) {
+        return false
+    }
+    true
+}
+
+fn fold_unit(u: u16) -> u16 {
+    if u >= 0x41u16 && u <= 0x5Au16 {
+        return u + 32u16
+    }
+    if u >= 0xC0u16 && u <= 0xDEu16 && u != 0xD7u16 {
+        return u + 32u16
+    }
+    u
+}
+
+fn name_matches(name: [u16], want: [u16], folded: bool) -> bool {
+    if name.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let a = if folded { fold_unit(name[i]) } else { name[i] }
+        let b = if folded { fold_unit(want[i]) } else { want[i] }
+        if a != b {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn join_path(parent: str, name: str) -> str {
+    let bytes = std.bytes.of_str(parent)
+    if bytes.len() == 0 {
+        return name.clone()
+    }
+    let last = bytes[bytes.len() - 1]
+    if last == 92 || last == 47 {
+        return "$parent$name"
+    }
+    "$parent\\$name"
+}
+
+fn effective_top(top_n: u64) -> u64 {
+    if top_n > 1000 { 1000 } else { top_n }
+}
+
+// ===========================================================================
+// Naive builder: faithful copy of app/mft.blood mft_build's algorithm
+// (index map, whole-volume root scan, decode+link every canonical name,
+// memoised dir paths, path per in-subtree file, sort-all-then-truncate,
+// ancestor accumulation through hash maps), instrumented.
+// ===========================================================================
+
+struct NaiveLink {
+    rec_idx: u64
+    parent_record: u64
+    name: str
+}
+
+struct NaiveBuilder {
+    records: Vec<SubRecord>
+    index: std.Map<u64, u64>
+    links: Vec<NaiveLink> = []
+    primary: std.Map<u64, u64>
+    state_by: std.Map<u64, u64>
+    path_by: std.Map<u64, str>
+    root_record: u64
+    root_path: str
+    counters: Counters
+}
+
+fn naive_resolve_root(mut b: NaiveBuilder, root_components: Vec<str>) -> (u64, bool) {
+    let current = VOLUME_ROOT_RECORD
+    let c: u64 = 0
+    while c < root_components.len() {
+        let comp = root_components[c]
+        c = c + 1
+        if comp == "" || comp == "." {
+            continue
+        }
+        let want = std.utf16.utf8_to_utf16(comp)
+        let found: u64 = 0
+        let have = false
+        let pass: u64 = 0
+        while pass < 2 && !have {
+            let i: u64 = 0
+            while i < b.records.len() && !have {
+                b.counters.root_scan_records = b.counters.root_scan_records + 1
+                let rec = b.records[i]
+                b.counters.map_ops = b.counters.map_ops + 1
+                match b.index.get_cloned(rec.record_number) {
+                    .Some(idx) => {
+                        if idx == i {
+                            for name in rec.names {
+                                if name.parent_record == current
+                                    && name_is_canonical(rec, name)
+                                    && name_matches(name.name_utf16, want, pass == 1) {
+                                    found = rec.record_number
+                                    have = true
+                                }
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                i = i + 1
+            }
+            pass = pass + 1
+        }
+        if !have {
+            return (0, false)
+        }
+        current = found
+        let more = false
+        let k = c
+        while k < root_components.len() {
+            if root_components[k] != "" && root_components[k] != "." {
+                more = true
+            }
+            k = k + 1
+        }
+        if more {
+            b.counters.map_ops = b.counters.map_ops + 1
+            match b.index.get_cloned(current) {
+                .Some(idx) => {
+                    let rec = b.records[idx]
+                    if !rec.is_directory || rec.reparse_tag != 0u32 {
+                        return (0, false)
+                    }
+                }
+                .None => { return (0, false) }
+            }
+        }
+    }
+    (current, true)
+}
+
+fn naive_resolve_dir(mut b: NaiveBuilder, start: u64) -> u64 {
+    b.counters.map_ops = b.counters.map_ops + 1
+    match b.state_by.get_cloned(start) {
+        .Some(st) => { return st }
+        .None => {}
+    }
+    let chain: Vec<u64> = []
+    let cur = start
+    let result = ST_ORPHAN
+    let base_path = ""
+    let done = false
+    while !done {
+        if cur == b.root_record {
+            result = ST_IN
+            base_path = b.root_path.clone()
+            done = true
+        } else {
+            b.counters.map_ops = b.counters.map_ops + 1
+            match b.state_by.get_cloned(cur) {
+                .Some(st) => {
+                    result = st
+                    b.counters.map_ops = b.counters.map_ops + 1
+                    match b.path_by.get_cloned(cur) {
+                        .Some(p) => { base_path = p }
+                        .None => {}
+                    }
+                    done = true
+                }
+                .None => {
+                    let in_chain = false
+                    for ch in chain {
+                        if ch == cur { in_chain = true }
+                    }
+                    if in_chain {
+                        result = ST_CYCLE
+                        done = true
+                    } else {
+                        b.counters.map_ops = b.counters.map_ops + 1
+                        match b.index.get_cloned(cur) {
+                            .None => {
+                                result = ST_ORPHAN
+                                done = true
+                            }
+                            .Some(idx) => {
+                                let rec = b.records[idx]
+                                if !rec.is_directory || rec.reparse_tag != 0u32 {
+                                    result = ST_ORPHAN
+                                    done = true
+                                } else {
+                                    b.counters.map_ops = b.counters.map_ops + 1
+                                    match b.primary.get_cloned(cur) {
+                                        .None => {
+                                            result = if cur == VOLUME_ROOT_RECORD {
+                                                ST_OUTSIDE
+                                            } else {
+                                                ST_ORPHAN
+                                            }
+                                            done = true
+                                        }
+                                        .Some(link_idx) => {
+                                            chain.push(cur)
+                                            cur = b.links[link_idx].parent_record
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if result == ST_IN {
+        let parent_path = base_path
+        let i = chain.len()
+        while i > 0 {
+            i = i - 1
+            let rec_no = chain[i]
+            b.counters.map_ops = b.counters.map_ops + 1
+            match b.primary.get_cloned(rec_no) {
+                .Some(link_idx) => {
+                    let p = join_path(parent_path.clone(), b.links[link_idx].name.clone())
+                    b.counters.paths_built = b.counters.paths_built + 1
+                    b.counters.dir_paths_built = b.counters.dir_paths_built + 1
+                    b.counters.map_ops = b.counters.map_ops + 2
+                    b.path_by.insert(rec_no, p.clone())
+                    b.state_by.insert(rec_no, ST_IN)
+                    parent_path = p
+                }
+                .None => {
+                    b.counters.map_ops = b.counters.map_ops + 1
+                    b.state_by.insert(rec_no, ST_ORPHAN)
+                }
+            }
+        }
+    } else {
+        for rec_no in chain {
+            b.counters.map_ops = b.counters.map_ops + 1
+            b.state_by.insert(rec_no, result)
+        }
+        if chain.len() == 0 {
+            b.counters.map_ops = b.counters.map_ops + 1
+            b.state_by.insert(start, result)
+        }
+    }
+    result
+}
+
+fn naive_link_state(mut b: NaiveBuilder, link: NaiveLink) -> u64 {
+    if link.parent_record == b.root_record {
+        return ST_IN
+    }
+    naive_resolve_dir(mut b, link.parent_record)
+}
+
+fn naive_link_path(mut b: NaiveBuilder, link: NaiveLink) -> str {
+    b.counters.paths_built = b.counters.paths_built + 1
+    if link.parent_record == b.root_record {
+        return join_path(b.root_path.clone(), link.name.clone())
+    }
+    b.counters.map_ops = b.counters.map_ops + 1
+    match b.path_by.get_cloned(link.parent_record) {
+        .Some(p) => join_path(p, link.name.clone()),
+        .None => link.name.clone(),
+    }
+}
+
+fn map_or_zero(map: std.Map<u64, u64>, key: u64) -> u64 {
+    match map.get_cloned(key) {
+        .Some(v) => v,
+        .None => 0,
+    }
+}
+
+fn naive_accumulate(mut folder_alloc: std.Map<u64, u64>, mut b: NaiveBuilder,
+                    start_parent: u64, allocated: u64) {
+    let cur = start_parent
+    let guard: u64 = 0
+    while guard <= b.links.len() + 2 {
+        guard = guard + 1
+        b.counters.accumulate_steps = b.counters.accumulate_steps + 1
+        b.counters.map_ops = b.counters.map_ops + 2
+        folder_alloc.insert(cur, map_or_zero(folder_alloc, cur) + allocated)
+        if cur == b.root_record {
+            return
+        }
+        b.counters.map_ops = b.counters.map_ops + 1
+        match b.primary.get_cloned(cur) {
+            .Some(link_idx) => { cur = b.links[link_idx].parent_record }
+            .None => { return }
+        }
+    }
+}
+
+fn naive_accumulate_all(mut folder_size: std.Map<u64, u64>,
+                        mut folder_files: std.Map<u64, u64>,
+                        mut folder_alloc: std.Map<u64, u64>,
+                        mut b: NaiveBuilder, start_parent: u64,
+                        logical: u64, allocated: u64) {
+    let cur = start_parent
+    let guard: u64 = 0
+    while guard <= b.links.len() + 2 {
+        guard = guard + 1
+        b.counters.accumulate_steps = b.counters.accumulate_steps + 1
+        b.counters.map_ops = b.counters.map_ops + 6
+        folder_size.insert(cur, map_or_zero(folder_size, cur) + logical)
+        folder_files.insert(cur, map_or_zero(folder_files, cur) + 1)
+        folder_alloc.insert(cur, map_or_zero(folder_alloc, cur) + allocated)
+        if cur == b.root_record {
+            return
+        }
+        b.counters.map_ops = b.counters.map_ops + 1
+        match b.primary.get_cloned(cur) {
+            .Some(link_idx) => { cur = b.links[link_idx].parent_record }
+            .None => { return }
+        }
+    }
+}
+
+pub fn naive_build(move records: Vec<SubRecord>, root_components: Vec<str>,
+                   root_path: str, top_n: u64) -> (SubSummary, Counters) {
+    let summary = SubSummary {
+        root: root_path.clone(), ok: false, records_seen: records.len(),
+    }
+    let eff_top = effective_top(top_n)
+    let b = NaiveBuilder {
+        records,
+        index: std.Map.new<u64, u64>(),
+        primary: std.Map.new<u64, u64>(),
+        state_by: std.Map.new<u64, u64>(),
+        path_by: std.Map.new<u64, str>(),
+        root_record: VOLUME_ROOT_RECORD,
+        root_path: root_path.clone(),
+        counters: Counters {},
+    }
+
+    let i: u64 = 0
+    while i < b.records.len() {
+        let rec = b.records[i]
+        if !rec.ok {
+            summary.skipped = summary.skipped + 1
+        } else if rec.is_extension {
+            summary.skipped = summary.skipped + 1
+        } else if rec.record_number < 16 && rec.record_number != VOLUME_ROOT_RECORD {
+            // NTFS metadata: excluded, not skipped.
+        } else {
+            b.counters.map_ops = b.counters.map_ops + 1
+            match b.index.get_cloned(rec.record_number) {
+                .Some(_) => {
+                    summary.skipped = summary.skipped + 1
+                }
+                .None => {
+                    b.counters.map_ops = b.counters.map_ops + 1
+                    b.index.insert(rec.record_number, i)
+                    if rec.has_attr_list {
+                        summary.attr_list_records = summary.attr_list_records + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    let (root_record, resolved) = naive_resolve_root(mut b, root_components)
+    if !resolved {
+        return (summary, b.counters)
+    }
+    b.root_record = root_record
+    b.state_by.insert(root_record, ST_IN)
+    b.path_by.insert(root_record, root_path.clone())
+    b.counters.map_ops = b.counters.map_ops + 3
+    match b.index.get_cloned(root_record) {
+        .None => { return (summary, b.counters) }
+        .Some(root_idx) => {
+            summary.root_found = true
+            if !b.records[root_idx].is_directory
+                || b.records[root_idx].reparse_tag != 0u32 {
+                return (summary, b.counters)
+            }
+            summary.ok = true
+            summary.dir_allocated = b.records[root_idx].allocated
+        }
+    }
+
+    // Pass 2: decode + link EVERY canonical name on the volume.
+    i = 0
+    while i < b.records.len() {
+        let rec = b.records[i]
+        b.counters.map_ops = b.counters.map_ops + 1
+        match b.index.get_cloned(rec.record_number) {
+            .Some(idx) => {
+                if idx == i && rec.record_number != root_record {
+                    let n: u64 = 0
+                    while n < rec.names.len() {
+                        let name = rec.names[n]
+                        if name_is_canonical(rec, name) {
+                            b.counters.names_decoded = b.counters.names_decoded + 1
+                            b.counters.links_built = b.counters.links_built + 1
+                            let link_idx = b.links.len()
+                            b.links.push(NaiveLink {
+                                rec_idx: i,
+                                parent_record: name.parent_record,
+                                name: std.utf16.utf16_to_utf8_lossy(name.name_utf16.clone()),
+                            })
+                            if rec.is_directory && rec.reparse_tag == 0u32 {
+                                b.counters.map_ops = b.counters.map_ops + 1
+                                match b.primary.get_cloned(rec.record_number) {
+                                    .None => {
+                                        b.counters.map_ops = b.counters.map_ops + 1
+                                        b.primary.insert(rec.record_number, link_idx)
+                                    }
+                                    .Some(_) => {}
+                                }
+                            }
+                        }
+                        n = n + 1
+                    }
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+
+    let folder_size: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let folder_files: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let folder_alloc: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let in_tree_dirs: Vec<u64> = []
+    i = 0
+    while i < b.records.len() {
+        let rec = b.records[i]
+        b.counters.map_ops = b.counters.map_ops + 1
+        match b.index.get_cloned(rec.record_number) {
+            .Some(idx) => {
+                if idx == i && rec.is_directory && rec.reparse_tag == 0u32 {
+                    if naive_resolve_dir(mut b, rec.record_number) == ST_IN {
+                        b.counters.map_ops = b.counters.map_ops + 6
+                        folder_size.insert(rec.record_number, map_or_zero(folder_size, rec.record_number))
+                        folder_files.insert(rec.record_number, map_or_zero(folder_files, rec.record_number))
+                        folder_alloc.insert(rec.record_number,
+                            map_or_zero(folder_alloc, rec.record_number) + rec.allocated)
+                        if rec.record_number != root_record {
+                            b.counters.map_ops = b.counters.map_ops + 1
+                            match b.primary.get_cloned(rec.record_number) {
+                                .Some(link_idx) => {
+                                    naive_accumulate(mut folder_alloc, mut b,
+                                        b.links[link_idx].parent_record, rec.allocated)
+                                }
+                                .None => {}
+                            }
+                        }
+                        if rec.record_number != root_record {
+                            summary.dirs = summary.dirs + 1
+                            summary.dir_allocated = summary.dir_allocated + rec.allocated
+                            in_tree_dirs.push(rec.record_number)
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+
+    let seen_unique: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let largest: Vec<SubEntry> = []
+    for link in b.links {
+        let rec = b.records[link.rec_idx]
+        if rec.is_directory && rec.reparse_tag == 0u32 {
+            b.counters.map_ops = b.counters.map_ops + 1
+            match b.primary.get_cloned(rec.record_number) {
+                .Some(primary_idx) => {
+                    if b.links[primary_idx].parent_record != link.parent_record
+                        || b.links[primary_idx].name != link.name {
+                        continue
+                    }
+                }
+                .None => { continue }
+            }
+        }
+        let st = naive_link_state(mut b, link)
+        if st == ST_OUTSIDE {
+            continue
+        }
+        if st != ST_IN {
+            summary.skipped = summary.skipped + 1
+            continue
+        }
+        if rec.is_directory && rec.reparse_tag == 0u32 {
+            continue
+        }
+        b.counters.map_ops = b.counters.map_ops + 1
+        let first_for_record = match seen_unique.get_cloned(rec.record_number) {
+            .Some(_) => false,
+            .None => {
+                b.counters.map_ops = b.counters.map_ops + 1
+                seen_unique.insert(rec.record_number, 1)
+                true
+            }
+        }
+        if rec.reparse_tag != 0u32 {
+            summary.reparse_leaves = summary.reparse_leaves + 1
+            if rec.reparse_tag == TAG_SYMLINK {
+                summary.symlinks = summary.symlinks + 1
+            }
+            if rec.attrs & (ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0u32 {
+                summary.cloud_placeholders = summary.cloud_placeholders + 1
+            }
+            summary.apparent_allocated = summary.apparent_allocated + rec.allocated
+            if first_for_record {
+                summary.unique_allocated = summary.unique_allocated + rec.allocated
+            }
+            naive_accumulate(mut folder_alloc, mut b, link.parent_record, rec.allocated)
+            continue
+        }
+        summary.files = summary.files + 1
+        if rec.logical == 0 {
+            summary.zero_byte_files = summary.zero_byte_files + 1
+        }
+        summary.apparent_bytes = summary.apparent_bytes + rec.logical
+        summary.apparent_allocated = summary.apparent_allocated + rec.allocated
+        if first_for_record {
+            summary.unique_files = summary.unique_files + 1
+            summary.unique_bytes = summary.unique_bytes + rec.logical
+            summary.unique_allocated = summary.unique_allocated + rec.allocated
+        } else {
+            summary.hardlink_aliases = summary.hardlink_aliases + 1
+        }
+        // Full path for EVERY in-subtree file, sorted, then truncated.
+        largest.push(SubEntry {
+            path: naive_link_path(mut b, link),
+            size: rec.logical,
+            allocated: rec.allocated,
+        })
+        naive_accumulate_all(mut folder_size, mut folder_files, mut folder_alloc,
+            mut b, link.parent_record, rec.logical, rec.allocated)
+    }
+    b.counters.largest_peak = largest.len()
+
+    largest.sort_by { (a: SubEntry, b2: SubEntry) -> std.Ordering =>
+        match b2.size.cmp(a.size) {
+            .Equal => a.path.cmp(b2.path),
+            other => other,
+        }
+    }
+    for entry in largest {
+        if summary.largest.len() >= eff_top {
+            break
+        }
+        summary.largest.push(entry.clone())
+    }
+
+    let folders: Vec<SubDirTotal> = []
+    for rec_no in in_tree_dirs {
+        b.counters.map_ops = b.counters.map_ops + 4
+        b.counters.paths_built = b.counters.paths_built + 1
+        b.counters.folder_entries_built = b.counters.folder_entries_built + 1
+        let path = match b.path_by.get_cloned(rec_no) {
+            .Some(p) => p,
+            .None => "",
+        }
+        folders.push(SubDirTotal {
+            path,
+            size: map_or_zero(folder_size, rec_no),
+            files: map_or_zero(folder_files, rec_no),
+            allocated: map_or_zero(folder_alloc, rec_no),
+        })
+    }
+    folders.sort_by { (a: SubDirTotal, b2: SubDirTotal) -> std.Ordering =>
+        match b2.size.cmp(a.size) {
+            .Equal => a.path.cmp(b2.path),
+            other => other,
+        }
+    }
+    for folder in folders {
+        if summary.top_folders.len() >= eff_top {
+            break
+        }
+        summary.top_folders.push(folder.clone())
+    }
+    (summary, b.counters)
+}
+
+// ===========================================================================
+// Fast builder: dense SoA + directory-state marking + per-name gate +
+// threshold largest/top_folders with deferred paths + reverse-depth
+// aggregation. No hash maps in hot passes (dir-path cache only, touched
+// directories only).
+// ===========================================================================
+
+const NO_PARENT: u32 = 0xFFFF_FFFFu32
+
+struct DirLink {
+    rec_idx: u64
+    parent_record: u64
+    name_idx: u64
+}
+
+struct CandRef {
+    size: u64
+    allocated: u64
+    rec_idx: u64
+    name_idx: u64
+    parent_record: u64
+}
+
+struct FastBuilder {
+    records: Vec<SubRecord>
+    max_record: u64
+    idx_plus1: Vec<u32>       // record -> records index + 1 (0 = not indexed)
+    parent: Vec<u32>          // real dir -> primary parent record / NO_PARENT
+    primary_name: Vec<u32>    // real dir -> primary name index + 1 (0 = nameless)
+    state: Vec<u8>            // real dir -> ST_* (dense byte)
+    depth: Vec<u32>           // in-tree dir -> depth below root (root = 0)
+    seen: Vec<u8>             // record -> unique totals already counted
+    folder_size: Vec<u64>
+    folder_files: Vec<u64>
+    folder_alloc: Vec<u64>
+    visit_stamp: Vec<u32>
+    visit_mark: u32
+    dir_links: Vec<DirLink> = []
+    dir_recs: Vec<u64> = []
+    in_dirs: Vec<u64> = []
+    root_record: u64
+    root_path: str
+    dir_path_cache: std.Map<u64, str>
+    counters: Counters
+}
+
+fn fast_is_indexed(f: FastBuilder, rec_no: u64) -> bool {
+    rec_no <= f.max_record && f.idx_plus1[rec_no] != 0u32
+}
+
+fn fast_is_real_dir(f: FastBuilder, rec_no: u64) -> bool {
+    if !fast_is_indexed(f, rec_no) {
+        return false
+    }
+    let rec = f.records[(f.idx_plus1[rec_no] - 1u32).to_u64()]
+    rec.is_directory && rec.reparse_tag == 0u32
+}
+
+// Resolve root components scanning directory links only. Full-record
+// scan only when the FINAL component is not a directory link, to keep
+// root_found parity for file/reparse/missing roots.
+fn fast_resolve_root(mut f: FastBuilder, root_components: Vec<str>) -> (u64, bool) {
+    let current = VOLUME_ROOT_RECORD
+    let c: u64 = 0
+    while c < root_components.len() {
+        let comp = root_components[c]
+        c = c + 1
+        if comp == "" || comp == "." {
+            continue
+        }
+        let want = std.utf16.utf8_to_utf16(comp)
+        let more = false
+        let k = c
+        while k < root_components.len() {
+            if root_components[k] != "" && root_components[k] != "." {
+                more = true
+            }
+            k = k + 1
+        }
+        let found: u64 = 0
+        let have = false
+        let pass: u64 = 0
+        while pass < 2 && !have {
+            for dl in f.dir_links {
+                f.counters.root_scan_records = f.counters.root_scan_records + 1
+                if dl.parent_record == current {
+                    let rec = f.records[dl.rec_idx]
+                    let name = rec.names[dl.name_idx]
+                    if name_matches(name.name_utf16, want, pass == 1) {
+                        found = rec.record_number
+                        have = true
+                        break
+                    }
+                }
+            }
+            pass = pass + 1
+        }
+        if !have && !more {
+            // Final component: may be a file (root_found, not ok) —
+            // one full scan on this error path only, integer parent
+            // check first, no map, no decode.
+            let pass2: u64 = 0
+            while pass2 < 2 && !have {
+                let i: u64 = 0
+                while i < f.records.len() && !have {
+                    f.counters.root_scan_records = f.counters.root_scan_records + 1
+                    let rec = f.records[i]
+                    if fast_is_indexed(f, rec.record_number)
+                        && f.idx_plus1[rec.record_number].to_u64() == i + 1 {
+                        for name in rec.names {
+                            if name.parent_record == current
+                                && name_is_canonical(rec, name)
+                                && name_matches(name.name_utf16, want, pass2 == 1) {
+                                found = rec.record_number
+                                have = true
+                            }
+                        }
+                    }
+                    i = i + 1
+                }
+                pass2 = pass2 + 1
+            }
+        }
+        if !have {
+            return (0, false)
+        }
+        current = found
+        if more {
+            if !fast_is_real_dir(f, current) {
+                return (0, false)
+            }
+        }
+    }
+    (current, true)
+}
+
+// Mark one directory's state by walking primary parents, memoised in
+// the dense state array. Chain nodes are stamped for O(1) cycle checks;
+// depth is assigned on unwind when the chain lands IN.
+fn fast_mark_dir(mut f: FastBuilder, start: u64) {
+    if f.state[start] != 0u8 {
+        return
+    }
+    f.visit_mark = f.visit_mark + 1u32
+    let mark = f.visit_mark
+    let chain: Vec<u64> = []
+    let cur = start
+    let result = ST_ORPHAN
+    let base_depth: u64 = 0
+    let done = false
+    while !done {
+        if f.state[cur] != 0u8 {
+            result = f.state[cur].to_u64()
+            base_depth = f.depth[cur].to_u64()
+            done = true
+        } else if f.visit_stamp[cur] == mark {
+            result = ST_CYCLE
+            done = true
+        } else {
+            f.visit_stamp[cur] = mark
+            chain.push(cur)
+            let p = f.parent[cur]
+            if p == NO_PARENT {
+                // Nameless dir: volume root means outside, else orphan.
+                result = if cur == VOLUME_ROOT_RECORD { ST_OUTSIDE } else { ST_ORPHAN }
+                done = true
+            } else if fast_is_real_dir(f, p.to_u64()) {
+                cur = p.to_u64()
+            } else {
+                // Missing / file / reparse / system parent: orphan.
+                result = ST_ORPHAN
+                done = true
+            }
+        }
+    }
+    let i: u64 = 0
+    while i < chain.len() {
+        let rec_no = chain[i]
+        f.state[rec_no] = result.to_u8()
+        if result == ST_IN {
+            // chain[0] deepest, chain[last] hangs under the base.
+            f.depth[rec_no] = (base_depth + (chain.len() - i)).to_u32()
+        }
+        i = i + 1
+    }
+}
+
+// State of a link's parent directory, dense lookup only.
+fn fast_parent_state(f: FastBuilder, parent_record: u64) -> u64 {
+    // After marking, state != 0 iff parent is an indexed real
+    // directory (root is preset IN, volume root OUTSIDE when the
+    // scan root is a descendant). One dense byte read per name.
+    if parent_record <= f.max_record && f.state[parent_record] != 0u8 {
+        return f.state[parent_record].to_u64()
+    }
+    ST_ORPHAN
+}
+
+// Reconstruct a directory path on demand (top_folders / largest
+// survivors and tie groups only), memoised per touched directory.
+fn fast_dir_path(mut f: FastBuilder, rec_no: u64) -> str {
+    if rec_no == f.root_record {
+        return f.root_path.clone()
+    }
+    f.counters.map_ops = f.counters.map_ops + 1
+    match f.dir_path_cache.get_cloned(rec_no) {
+        .Some(p) => { return p }
+        .None => {}
+    }
+    // Collect chain up to root (or a cached ancestor), then unwind.
+    let chain: Vec<u64> = []
+    let cur = rec_no
+    let base_path = f.root_path.clone()
+    let done = false
+    while !done {
+        if cur == f.root_record {
+            base_path = f.root_path.clone()
+            done = true
+        } else {
+            f.counters.map_ops = f.counters.map_ops + 1
+            match f.dir_path_cache.get_cloned(cur) {
+                .Some(p) => {
+                    base_path = p
+                    done = true
+                }
+                .None => {
+                    chain.push(cur)
+                    let p = f.parent[cur]
+                    if p == NO_PARENT {
+                        base_path = f.root_path.clone()
+                        done = true
+                    } else {
+                        cur = p.to_u64()
+                    }
+                }
+            }
+        }
+    }
+    let parent_path = base_path
+    let i = chain.len()
+    while i > 0 {
+        i = i - 1
+        let dir_no = chain[i]
+        let rec = f.records[(f.idx_plus1[dir_no] - 1u32).to_u64()]
+        let name_idx = (f.primary_name[dir_no] - 1u32).to_u64()
+        f.counters.names_decoded = f.counters.names_decoded + 1
+        let name = std.utf16.utf16_to_utf8_lossy(rec.names[name_idx].name_utf16.clone())
+        let p = join_path(parent_path.clone(), name)
+        f.counters.paths_built = f.counters.paths_built + 1
+        f.counters.dir_paths_built = f.counters.dir_paths_built + 1
+        f.counters.map_ops = f.counters.map_ops + 1
+        f.dir_path_cache.insert(dir_no, p.clone())
+        parent_path = p
+    }
+    parent_path
+}
+
+fn fast_candidate_path(mut f: FastBuilder, cand: CandRef) -> str {
+    let dir_path = fast_dir_path(mut f, cand.parent_record)
+    let rec = f.records[cand.rec_idx]
+    f.counters.names_decoded = f.counters.names_decoded + 1
+    f.counters.paths_built = f.counters.paths_built + 1
+    let name = std.utf16.utf16_to_utf8_lossy(rec.names[cand.name_idx].name_utf16.clone())
+    join_path(dir_path, name)
+}
+
+pub fn fast_build(move records: Vec<SubRecord>, root_components: Vec<str>,
+                  root_path: str, top_n: u64) -> (SubSummary, Counters) {
+    // Dense eligibility: record numbers are $MFT positions, so a real
+    // volume is dense. Sparse/absurd numbering falls back (production
+    // should use a map-keyed variant of the same filter there).
+    let max_record: u64 = 0
+    for rec in records {
+        if rec.record_number > max_record {
+            max_record = rec.record_number
+        }
+    }
+    if max_record > 4000000 || max_record > records.len() * 16 + 65536 {
+        let (s, c) = naive_build(move records, root_components, root_path, top_n)
+        c.dense_fallback = 1
+        return (s, c)
+    }
+
+    let summary = SubSummary {
+        root: root_path.clone(), ok: false, records_seen: records.len(),
+    }
+    let eff_top = effective_top(top_n)
+    let slots = max_record + 1
+    let f = FastBuilder {
+        records,
+        max_record,
+        idx_plus1: std.Vec.filled<u32>(slots, 0u32),
+        parent: std.Vec.filled<u32>(slots, NO_PARENT),
+        primary_name: std.Vec.filled<u32>(slots, 0u32),
+        state: std.Vec.filled<u8>(slots, 0u8),
+        depth: std.Vec.filled<u32>(slots, 0u32),
+        seen: std.Vec.filled<u8>(slots, 0u8),
+        folder_size: std.Vec.filled<u64>(slots, 0),
+        folder_files: std.Vec.filled<u64>(slots, 0),
+        folder_alloc: std.Vec.filled<u64>(slots, 0),
+        visit_stamp: std.Vec.filled<u32>(slots, 0u32),
+        visit_mark: 0u32,
+        root_record: VOLUME_ROOT_RECORD,
+        root_path: root_path.clone(),
+        dir_path_cache: std.Map.new<u64, str>(),
+        counters: Counters {},
+    }
+    // u32 x5 + u8 x2 + u64 x3 per slot.
+    f.counters.dense_bytes = slots * (4 * 5 + 2 + 8 * 3)
+
+    // Pass 1: dense index (first wins), collect directory links/records.
+    // No name decoding anywhere in this pass.
+    let i: u64 = 0
+    while i < f.records.len() {
+        let rec = f.records[i]
+        if !rec.ok {
+            summary.skipped = summary.skipped + 1
+        } else if rec.is_extension {
+            summary.skipped = summary.skipped + 1
+        } else if rec.record_number < 16 && rec.record_number != VOLUME_ROOT_RECORD {
+            // NTFS metadata: excluded, not skipped.
+        } else if f.idx_plus1[rec.record_number] != 0u32 {
+            summary.skipped = summary.skipped + 1
+        } else {
+            f.idx_plus1[rec.record_number] = (i + 1).to_u32()
+            if rec.has_attr_list {
+                summary.attr_list_records = summary.attr_list_records + 1
+            }
+            if rec.is_directory {
+                let n: u64 = 0
+                while n < rec.names.len() {
+                    if name_is_canonical(rec, rec.names[n]) {
+                        f.dir_links.push(DirLink {
+                            rec_idx: i,
+                            parent_record: rec.names[n].parent_record,
+                            name_idx: n,
+                        })
+                    }
+                    n = n + 1
+                }
+                if rec.reparse_tag == 0u32 {
+                    f.dir_recs.push(rec.record_number)
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    let (root_record, resolved) = fast_resolve_root(mut f, root_components)
+    if !resolved {
+        return (summary, f.counters)
+    }
+    f.root_record = root_record
+    if !fast_is_indexed(f, root_record) {
+        return (summary, f.counters)
+    }
+    summary.root_found = true
+    let root_rec = f.records[(f.idx_plus1[root_record] - 1u32).to_u64()]
+    if !root_rec.is_directory || root_rec.reparse_tag != 0u32 {
+        return (summary, f.counters)
+    }
+    summary.ok = true
+    summary.dir_allocated = root_rec.allocated
+    f.folder_alloc[root_record] = root_rec.allocated
+
+    // Pass 2: primary parent per real directory (first canonical name,
+    // parity with current primary-link choice), then mark states.
+    for dir_no in f.dir_recs {
+        let rec = f.records[(f.idx_plus1[dir_no] - 1u32).to_u64()]
+        let n: u64 = 0
+        while n < rec.names.len() && f.primary_name[dir_no] == 0u32 {
+            if name_is_canonical(rec, rec.names[n]) {
+                // Parent may exceed dense range (orphan): keep value,
+                // fast_is_real_dir guards every dereference.
+                f.parent[dir_no] = if rec.names[n].parent_record > 0xFFFF_FFFEu64 {
+                    NO_PARENT
+                } else {
+                    rec.names[n].parent_record.to_u32()
+                }
+                f.primary_name[dir_no] = (n + 1).to_u32()
+            }
+            n = n + 1
+        }
+    }
+    f.state[root_record] = ST_IN.to_u8()
+    f.depth[root_record] = 0u32
+    if root_record != VOLUME_ROOT_RECORD && fast_is_real_dir(f, VOLUME_ROOT_RECORD) {
+        f.state[VOLUME_ROOT_RECORD] = ST_OUTSIDE.to_u8()
+    }
+    for dir_no in f.dir_recs {
+        fast_mark_dir(mut f, dir_no)
+    }
+    // In-tree dirs + orphan/cycle dir-link skipped parity: current code
+    // counts a real dir's primary link in pass 3 when its chain is
+    // orphan/cycle (aliases and nameless dirs never counted).
+    for dir_no in f.dir_recs {
+        if dir_no == root_record {
+            continue
+        }
+        let st = f.state[dir_no].to_u64()
+        if st == ST_IN {
+            let rec = f.records[(f.idx_plus1[dir_no] - 1u32).to_u64()]
+            summary.dirs = summary.dirs + 1
+            summary.dir_allocated = summary.dir_allocated + rec.allocated
+            f.folder_alloc[dir_no] = rec.allocated
+            f.in_dirs.push(dir_no)
+        } else if (st == ST_ORPHAN || st == ST_CYCLE)
+            && f.primary_name[dir_no] != 0u32 {
+            summary.skipped = summary.skipped + 1
+        }
+    }
+
+    // Pass 3: per-name gate on parent state. OUTSIDE names cost one
+    // dense byte read; IN names account totals with no name decode.
+    let cand_refs: Vec<CandRef> = []
+    i = 0
+    while i < f.records.len() {
+        let rec = f.records[i]
+        if fast_is_indexed(f, rec.record_number)
+            && f.idx_plus1[rec.record_number].to_u64() == i + 1
+            && rec.record_number != root_record
+            && !(rec.is_directory && rec.reparse_tag == 0u32) {
+            let n: u64 = 0
+            while n < rec.names.len() {
+                let name = rec.names[n]
+                let st = fast_parent_state(f, name.parent_record)
+                if st == ST_OUTSIDE || name_is_canonical(rec, name) {
+                    if st == ST_OUTSIDE {
+                        // Out of subtree: skipped cheaply, not counted.
+                    } else if st != ST_IN {
+                        summary.skipped = summary.skipped + 1
+                    } else {
+                        let first_for_record = f.seen[rec.record_number] == 0u8
+                        if first_for_record {
+                            f.seen[rec.record_number] = 1u8
+                        }
+                        if rec.reparse_tag != 0u32 {
+                            summary.reparse_leaves = summary.reparse_leaves + 1
+                            if rec.reparse_tag == TAG_SYMLINK {
+                                summary.symlinks = summary.symlinks + 1
+                            }
+                            if rec.attrs & (ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0u32 {
+                                summary.cloud_placeholders = summary.cloud_placeholders + 1
+                            }
+                            summary.apparent_allocated = summary.apparent_allocated + rec.allocated
+                            if first_for_record {
+                                summary.unique_allocated = summary.unique_allocated + rec.allocated
+                            }
+                            f.folder_alloc[name.parent_record] =
+                                f.folder_alloc[name.parent_record] + rec.allocated
+                            f.counters.accumulate_steps = f.counters.accumulate_steps + 1
+                        } else {
+                            summary.files = summary.files + 1
+                            if rec.logical == 0 {
+                                summary.zero_byte_files = summary.zero_byte_files + 1
+                            }
+                            summary.apparent_bytes = summary.apparent_bytes + rec.logical
+                            summary.apparent_allocated = summary.apparent_allocated + rec.allocated
+                            if first_for_record {
+                                summary.unique_files = summary.unique_files + 1
+                                summary.unique_bytes = summary.unique_bytes + rec.logical
+                                summary.unique_allocated = summary.unique_allocated + rec.allocated
+                            } else {
+                                summary.hardlink_aliases = summary.hardlink_aliases + 1
+                            }
+                            // Parent folder only; ancestors via rollup.
+                            f.folder_size[name.parent_record] =
+                                f.folder_size[name.parent_record] + rec.logical
+                            f.folder_files[name.parent_record] =
+                                f.folder_files[name.parent_record] + 1
+                            f.folder_alloc[name.parent_record] =
+                                f.folder_alloc[name.parent_record] + rec.allocated
+                            f.counters.accumulate_steps = f.counters.accumulate_steps + 1
+                            if eff_top > 0 {
+                                cand_refs.push(CandRef {
+                                    size: rec.logical,
+                                    allocated: rec.allocated,
+                                    rec_idx: i,
+                                    name_idx: n,
+                                    parent_record: name.parent_record,
+                                })
+                            }
+                        }
+                    }
+                }
+                n = n + 1
+            }
+        }
+        i = i + 1
+    }
+    f.counters.largest_peak = cand_refs.len()
+
+    // Reverse-depth rollup: deepest in-tree folders first.
+    let max_depth: u64 = 0
+    for dir_no in f.in_dirs {
+        if f.depth[dir_no].to_u64() > max_depth {
+            max_depth = f.depth[dir_no].to_u64()
+        }
+    }
+    let buckets: Vec<Vec<u64>> = []
+    let d: u64 = 0
+    while d <= max_depth {
+        buckets.push([])
+        d = d + 1
+    }
+    for dir_no in f.in_dirs {
+        let bucket = buckets[f.depth[dir_no].to_u64()].clone()
+        bucket.push(dir_no)
+        buckets[f.depth[dir_no].to_u64()] = bucket
+    }
+    d = max_depth
+    while d >= 1 {
+        for dir_no in buckets[d] {
+            let p = f.parent[dir_no].to_u64()
+            f.folder_size[p] = f.folder_size[p] + f.folder_size[dir_no]
+            f.folder_files[p] = f.folder_files[p] + f.folder_files[dir_no]
+            f.folder_alloc[p] = f.folder_alloc[p] + f.folder_alloc[dir_no]
+            f.counters.accumulate_steps = f.counters.accumulate_steps + 1
+        }
+        if d == 1 {
+            break
+        }
+        d = d - 1
+    }
+
+    // Largest by threshold: paths only for size > T plus the tie group.
+    if eff_top > 0 && cand_refs.len() > 0 {
+        let sizes: Vec<u64> = []
+        for cand in cand_refs {
+            sizes.push(cand.size)
+        }
+        sizes.sort_by { (a: u64, b2: u64) -> std.Ordering => b2.cmp(a) }
+        let take = if eff_top < sizes.len() { eff_top } else { sizes.len() }
+        let threshold = sizes[take - 1]
+        let guaranteed: Vec<SubEntry> = []
+        let tied: Vec<SubEntry> = []
+        for cand in cand_refs {
+            if cand.size > threshold {
+                guaranteed.push(SubEntry {
+                    path: fast_candidate_path(mut f, cand),
+                    size: cand.size,
+                    allocated: cand.allocated,
+                })
+            } else if cand.size == threshold {
+                f.counters.tie_group = f.counters.tie_group + 1
+                tied.push(SubEntry {
+                    path: fast_candidate_path(mut f, cand),
+                    size: cand.size,
+                    allocated: cand.allocated,
+                })
+            }
+        }
+        tied.sort_by { (a: SubEntry, b2: SubEntry) -> std.Ordering => a.path.cmp(b2.path) }
+        let slots_left = take - guaranteed.len()
+        let t: u64 = 0
+        while t < slots_left && t < tied.len() {
+            guaranteed.push(tied[t].clone())
+            t = t + 1
+        }
+        guaranteed.sort_by { (a: SubEntry, b2: SubEntry) -> std.Ordering =>
+            match b2.size.cmp(a.size) {
+                .Equal => a.path.cmp(b2.path),
+                other => other,
+            }
+        }
+        summary.largest = guaranteed
+    }
+
+    // Top folders by threshold over in-tree dirs, same deferral.
+    if eff_top > 0 && f.in_dirs.len() > 0 {
+        let sizes: Vec<u64> = []
+        for dir_no in f.in_dirs {
+            sizes.push(f.folder_size[dir_no])
+        }
+        sizes.sort_by { (a: u64, b2: u64) -> std.Ordering => b2.cmp(a) }
+        let take = if eff_top < sizes.len() { eff_top } else { sizes.len() }
+        let threshold = sizes[take - 1]
+        let guaranteed: Vec<SubDirTotal> = []
+        let tied: Vec<SubDirTotal> = []
+        for dir_no in f.in_dirs {
+            if f.folder_size[dir_no] > threshold {
+                f.counters.folder_entries_built = f.counters.folder_entries_built + 1
+                guaranteed.push(SubDirTotal {
+                    path: fast_dir_path(mut f, dir_no),
+                    size: f.folder_size[dir_no],
+                    files: f.folder_files[dir_no],
+                    allocated: f.folder_alloc[dir_no],
+                })
+            } else if f.folder_size[dir_no] == threshold {
+                f.counters.tie_group = f.counters.tie_group + 1
+                f.counters.folder_entries_built = f.counters.folder_entries_built + 1
+                tied.push(SubDirTotal {
+                    path: fast_dir_path(mut f, dir_no),
+                    size: f.folder_size[dir_no],
+                    files: f.folder_files[dir_no],
+                    allocated: f.folder_alloc[dir_no],
+                })
+            }
+        }
+        tied.sort_by { (a: SubDirTotal, b2: SubDirTotal) -> std.Ordering => a.path.cmp(b2.path) }
+        let slots_left = take - guaranteed.len()
+        let t: u64 = 0
+        while t < slots_left && t < tied.len() {
+            guaranteed.push(tied[t].clone())
+            t = t + 1
+        }
+        guaranteed.sort_by { (a: SubDirTotal, b2: SubDirTotal) -> std.Ordering =>
+            match b2.size.cmp(a.size) {
+                .Equal => a.path.cmp(b2.path),
+                other => other,
+            }
+        }
+        summary.top_folders = guaranteed
+    }
+
+    (summary, f.counters)
+}
+
+// ===========================================================================
+// Synthetic records + differential tests
+// ===========================================================================
+
+fn u16s(text: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(text)
+}
+
+fn name_in(parent: u64, text: str) -> SubName {
+    SubName { parent_record: parent, ns: NS_WIN32, name_utf16: u16s(text) }
+}
+
+fn dir_rec(record: u64, parent: u64, text: str, allocated: u64) -> SubRecord {
+    SubRecord {
+        record_number: record, is_directory: true, allocated,
+        names: [name_in(parent, text)],
+    }
+}
+
+fn file_rec(record: u64, parent: u64, text: str, logical: u64, allocated: u64) -> SubRecord {
+    SubRecord {
+        record_number: record, logical, allocated,
+        names: [name_in(parent, text)],
+    }
+}
+
+// C:\ (5) +- Users (100) +- Zefi (101) +- big.iso, notes.txt, shared.bin
+//         +- Downloads (102) +- shared.bin (2nd link), empty.dat
+//         +- linkdir (103 junction); $MFT (0 system)
+fn sample_records() -> Vec<SubRecord> {
+    let shared = file_rec(202, 101, "shared.bin", 100, 4096)
+    shared.names.push(name_in(102, "shared.bin"))
+    [
+        SubRecord {
+            record_number: 5, is_directory: true, allocated: 4096,
+            names: [name_in(5, ".")],
+        },
+        SubRecord { record_number: 0, logical: 999999, names: [name_in(5, "$$MFT")] },
+        dir_rec(100, 5, "Users", 4096),
+        dir_rec(101, 100, "Zefi", 4096),
+        dir_rec(102, 5, "Downloads", 4096),
+        SubRecord {
+            record_number: 103, is_directory: true, reparse_tag: 0xA000_0003u32,
+            allocated: 0, names: [name_in(5, "linkdir")],
+        },
+        file_rec(200, 101, "big.iso", 5000, 8192),
+        file_rec(201, 101, "notes.txt", 10, 4096),
+        shared,
+        file_rec(203, 102, "empty.dat", 0, 0),
+    ]
+}
+
+fn summaries_equal(a: SubSummary, b: SubSummary) -> bool {
+    if a.ok != b.ok || a.root_found != b.root_found
+        || a.files != b.files || a.unique_files != b.unique_files
+        || a.dirs != b.dirs || a.symlinks != b.symlinks
+        || a.skipped != b.skipped || a.zero_byte_files != b.zero_byte_files
+        || a.hardlink_aliases != b.hardlink_aliases
+        || a.apparent_bytes != b.apparent_bytes
+        || a.unique_bytes != b.unique_bytes
+        || a.apparent_allocated != b.apparent_allocated
+        || a.unique_allocated != b.unique_allocated
+        || a.dir_allocated != b.dir_allocated
+        || a.reparse_leaves != b.reparse_leaves
+        || a.cloud_placeholders != b.cloud_placeholders
+        || a.attr_list_records != b.attr_list_records
+        || a.records_seen != b.records_seen
+        || a.largest.len() != b.largest.len()
+        || a.top_folders.len() != b.top_folders.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.largest.len() {
+        if a.largest[i].path != b.largest[i].path
+            || a.largest[i].size != b.largest[i].size
+            || a.largest[i].allocated != b.largest[i].allocated {
+            return false
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < a.top_folders.len() {
+        if a.top_folders[i].path != b.top_folders[i].path
+            || a.top_folders[i].size != b.top_folders[i].size
+            || a.top_folders[i].files != b.top_folders[i].files
+            || a.top_folders[i].allocated != b.top_folders[i].allocated {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn assert_parity(move records: Vec<SubRecord>, comps: Vec<str>, root_path: str, top_n: u64) {
+    let (naive, _nc) = naive_build(move records.clone(), comps.clone(), root_path.clone(), top_n)
+    let (fast, _fc) = fast_build(move records, comps, root_path, top_n)
+    assert summaries_equal(naive, fast)
+}
+
+// Deterministic pseudo size, no overflow at generator scale.
+fn pseudo_size(i: u64) -> u64 {
+    ((i % 100000) * 1103515245 + 12345) % 5000000
+}
+
+// Whole-volume shape: big outside tree + Downloads subtree with nested
+// subdirs. Record numbers dense from 1000 (like $MFT positions).
+fn gen_volume(outside_dirs: u64, outside_files: u64,
+              sub_dirs: u64, sub_files: u64) -> Vec<SubRecord> {
+    let records: Vec<SubRecord> = []
+    records.push(SubRecord {
+        record_number: 5, is_directory: true, allocated: 4096,
+        names: [name_in(5, ".")],
+    })
+    records.push(dir_rec(100, 5, "Users", 4096))
+    records.push(dir_rec(101, 100, "Zefi", 4096))
+    records.push(dir_rec(102, 101, "Downloads", 4096))
+    let next: u64 = 1000
+    let outside_dir_recs: Vec<u64> = []
+    let i: u64 = 0
+    while i < outside_dirs {
+        // Outside dirs nested 3 deep under volume root / Users.
+        let parent = if i == 0 || i % 7 == 0 {
+            5
+        } else {
+            outside_dir_recs[i - 1]
+        }
+        records.push(dir_rec(next, parent, "odir$i", 4096))
+        outside_dir_recs.push(next)
+        next = next + 1
+        i = i + 1
+    }
+    i = 0
+    while i < outside_files {
+        let parent = if outside_dirs == 0 { 5 } else { outside_dir_recs[i % outside_dirs] }
+        let size = pseudo_size(i + 17)
+        records.push(file_rec(next, parent, "ofile$i.dat", size, (size / 4096 + 1) * 4096))
+        next = next + 1
+        i = i + 1
+    }
+    let sub_dir_recs: Vec<u64> = []
+    i = 0
+    while i < sub_dirs {
+        let parent = if i == 0 || i % 5 == 0 {
+            102
+        } else {
+            sub_dir_recs[i - 1]
+        }
+        records.push(dir_rec(next, parent, "sdir$i", 4096))
+        sub_dir_recs.push(next)
+        next = next + 1
+        i = i + 1
+    }
+    i = 0
+    while i < sub_files {
+        let parent = if sub_dirs == 0 || i % 11 == 0 {
+            102
+        } else {
+            sub_dir_recs[i % sub_dirs]
+        }
+        let size = pseudo_size(i + 999983)
+        records.push(file_rec(next, parent, "sfile$i.dat", size, (size / 4096 + 1) * 4096))
+        next = next + 1
+        i = i + 1
+    }
+    records
+}
+
+test "parity sample volume root and subtree" {
+    assert_parity(move sample_records(), [], "C:\\", 10)
+    assert_parity(move sample_records(), ["Downloads"], "D:\\Downloads", 10)
+    assert_parity(move sample_records(), ["users"], "C:\\Users", 2)
+    assert_parity(move sample_records(), ["Users", "ZEFI"], "C:\\Users\\Zefi", 1)
+    assert_parity(move sample_records(), [], "C:\\", 0)
+    assert_parity(move sample_records(), [], "C:\\", 1000)
+}
+
+test "parity missing and file roots" {
+    assert_parity(move sample_records(), ["Nope"], "C:\\Nope", 10)
+    assert_parity(move sample_records(), ["Users", "Zefi", "big.iso"], "C:\\Users\\Zefi\\big.iso", 10)
+    assert_parity(move sample_records(), ["Users", "Zefi", "big.iso", "x"], "C:\\x", 10)
+    assert_parity(move sample_records(), ["linkdir"], "C:\\linkdir", 10)
+    assert_parity(move [file_rec(800, 5, "x.txt", 1, 4096)], [], "C:\\", 10)
+}
+
+test "parity orphan cycle dos reparse duplicate extension" {
+    let root = SubRecord {
+        record_number: 5, is_directory: true, allocated: 4096,
+        names: [name_in(5, ".")],
+    }
+    let dos = file_rec(300, 5, "LongFileName.txt", 42, 4096)
+    dos.names.push(SubName {
+        parent_record: 5, ns: NS_DOS, name_utf16: u16s("LONGFI~1.TXT"),
+    })
+    let orphan = file_rec(400, 999999, "lost.txt", 10, 4096)
+    let a = dir_rec(401, 402, "A", 4096)
+    let bdir = dir_rec(402, 401, "B", 4096)
+    let inside = file_rec(403, 401, "inside.txt", 10, 4096)
+    let orphan_dir = dir_rec(404, 999998, "OrphanDir", 4096)
+    let orphan_child = file_rec(405, 404, "child.txt", 10, 4096)
+    let nameless_dir = SubRecord { record_number: 406, is_directory: true, allocated: 4096 }
+    let sym = SubRecord {
+        record_number: 600, reparse_tag: TAG_SYMLINK, allocated: 0,
+        logical: 30, names: [name_in(5, "sym")],
+    }
+    let cloud = SubRecord {
+        record_number: 601, reparse_tag: 0x9000_001Au32,
+        attrs: ATTR_RECALL_ON_DATA_ACCESS, allocated: 0, logical: 1000000,
+        names: [name_in(5, "cloud.docx")],
+    }
+    let ext = SubRecord { record_number: 500, is_extension: true, allocated: 8192 }
+    let bad = SubRecord { record_number: 501, ok: false }
+    let dup1 = file_rec(502, 5, "a.txt", 1, 4096)
+    let dup2 = file_rec(502, 5, "a.txt", 999, 4096)
+    let nameless = SubRecord { record_number: 503, logical: 7 }
+    let records: Vec<SubRecord> = [root, dos, orphan, a, bdir, inside, orphan_dir,
+                   orphan_child, nameless_dir, sym, cloud, ext, bad,
+                   dup1, dup2, nameless]
+    assert_parity(move records.clone(), [], "C:\\", 10)
+    // Subtree elsewhere: volume-wide orphan/cycle skipped must survive
+    // the early filter (parity trap).
+    let with_sub = records.clone()
+    with_sub.push(dir_rec(700, 5, "Downloads", 4096))
+    with_sub.push(file_rec(701, 700, "in.txt", 123, 4096))
+    assert_parity(move with_sub, ["Downloads"], "D:\\Downloads", 10)
+}
+
+test "parity dir alias primary choice and orphan dos alias" {
+    let records: Vec<SubRecord> = []
+    records.push(SubRecord {
+        record_number: 5, is_directory: true, allocated: 4096,
+        names: [name_in(5, ".")],
+    })
+    records.push(dir_rec(100, 5, "Downloads", 4096))
+    // Primary name outside, alias inside: current semantics resolve
+    // the dir by its primary link only, so it stays outside.
+    let aliased = dir_rec(101, 5, "OutsideName", 4096)
+    aliased.names.push(name_in(100, "InsideAlias"))
+    records.push(aliased)
+    records.push(file_rec(200, 101, "child.txt", 50, 4096))
+    // DOS alias + Win32 name, orphan parent: one skipped link, not two.
+    let orphan_dos = file_rec(201, 999997, "LongOrphan.txt", 10, 4096)
+    orphan_dos.names.push(SubName {
+        parent_record: 999997, ns: NS_DOS, name_utf16: u16s("LONGOR~1.TXT"),
+    })
+    records.push(orphan_dos)
+    records.push(file_rec(202, 100, "real.txt", 60, 4096))
+    assert_parity(move records.clone(), ["Downloads"], "D:\\Downloads", 10)
+    assert_parity(move records, [], "C:\\", 10)
+}
+
+test "parity hardlink across subtree boundary" {
+    let records = sample_records()
+    // shared.bin: link in Zefi (outside Downloads) + link in Downloads.
+    let (fast, _fc) = fast_build(move records.clone(), ["Downloads"], "D:\\Downloads", 10)
+    assert fast.ok
+    assert fast.files == 2
+    assert fast.unique_files == 2
+    assert fast.hardlink_aliases == 0
+    assert_parity(move records, ["Downloads"], "D:\\Downloads", 10)
+}
+
+test "parity largest and folder ties at threshold" {
+    let records: Vec<SubRecord> = []
+    records.push(SubRecord {
+        record_number: 5, is_directory: true, allocated: 4096,
+        names: [name_in(5, ".")],
+    })
+    records.push(dir_rec(100, 5, "Downloads", 4096))
+    records.push(dir_rec(101, 100, "bdir", 4096))
+    records.push(dir_rec(102, 100, "adir", 4096))
+    // Many equal-size files: threshold tie group must be path-sorted.
+    let i: u64 = 0
+    while i < 50 {
+        let parent = if i % 2 == 0 { 101 } else { 102 }
+        records.push(file_rec(1000 + i, parent, "tie$i.dat", 777, 4096))
+        i = i + 1
+    }
+    records.push(file_rec(2000, 100, "biggest.dat", 9999, 12288))
+    assert_parity(move records.clone(), ["Downloads"], "D:\\Downloads", 10)
+    assert_parity(move records.clone(), ["Downloads"], "D:\\Downloads", 1)
+    assert_parity(move records, ["Downloads"], "D:\\Downloads", 51)
+}
+
+test "fast counters collapse on subtree scan" {
+    let records = gen_volume(2000, 60000, 500, 4000)
+    let (naive, nc) = naive_build(move records.clone(),
+        ["users", "zefi", "downloads"], "D:\\Downloads", 10)
+    let (fast, fc) = fast_build(move records,
+        ["users", "zefi", "downloads"], "D:\\Downloads", 10)
+    assert summaries_equal(naive, fast)
+    // Whole-volume decode/link vs subtree-only path work.
+    assert nc.names_decoded > 60000
+    assert fc.names_decoded < 200
+    assert nc.links_built > 60000
+    assert fc.links_built == 0
+    assert nc.paths_built > 4000
+    assert fc.paths_built < 200
+    assert fc.root_scan_records < nc.root_scan_records / 10
+    assert fc.map_ops < nc.map_ops / 100
+    assert fc.accumulate_steps < nc.accumulate_steps
+    assert fc.dense_fallback == 0
+}
+
+test "parity generated volume root scan" {
+    // Whole-volume root: filter degenerates to IN everywhere; still
+    // no per-file paths (threshold) and exact totals.
+    let records = gen_volume(300, 5000, 100, 2000)
+    assert_parity(move records, [], "C:\\", 10)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    // Downloads-class shape at whole-volume scale: ~690k outside
+    // records, ~37.5k in the Downloads subtree (33k items class).
+    let records = gen_volume(10000, 680000, 5500, 32000)
+    let total = records.len()
+    let comps: Vec<str> = ["Users", "Zefi", "Downloads"]
+
+    let naive_records = records.clone()
+    let t0 = std.time.Timer.start()
+    let (naive, nc) = naive_build(move naive_records, comps.clone(), "D:\\Downloads", 10)
+    let naive_ms = t0.elapsed_ms()
+
+    let t1 = std.time.Timer.start()
+    let (fast, fc) = fast_build(move records, comps, "D:\\Downloads", 10)
+    let fast_ms = t1.elapsed_ms()
+
+    let equal = summaries_equal(naive.clone(), fast.clone())
+    let files = fast.files
+    let dirs = fast.dirs
+    let bytes = fast.unique_bytes
+    try {
+        std.sys.Stdio.write_out("mft-subtree spike: records=$total files=$files dirs=$dirs unique_bytes=$bytes parity=$equal\n")?
+        std.sys.Stdio.write_out("naive: ${naive_ms}ms root_scan=${nc.root_scan_records} decoded=${nc.names_decoded} links=${nc.links_built} paths=${nc.paths_built} dir_paths=${nc.dir_paths_built} largest_peak=${nc.largest_peak} folder_entries=${nc.folder_entries_built} accumulate=${nc.accumulate_steps} map_ops=${nc.map_ops}\n")?
+        std.sys.Stdio.write_out("fast:  ${fast_ms}ms root_scan=${fc.root_scan_records} decoded=${fc.names_decoded} links=${fc.links_built} paths=${fc.paths_built} dir_paths=${fc.dir_paths_built} largest_peak=${fc.largest_peak} folder_entries=${fc.folder_entries_built} accumulate=${fc.accumulate_steps} map_ops=${fc.map_ops} tie_group=${fc.tie_group} dense_bytes=${fc.dense_bytes} fallback=${fc.dense_fallback}\n")?
+    } catch { std.sys.IoError { .. } => () }
+    if equal { 0u8 } else { 1u8 }
+}

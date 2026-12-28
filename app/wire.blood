@@ -229,11 +229,7 @@ pub fn wire_encode_frame(frame_type: u8, seq: u32, payload: [u8]) -> Option<Vec<
         return .None // control frames always seq 0 (docs §4)
     }
     let out = wire_frame_header(frame_type, seq, payload.len().to_u32())
-    let i: u64 = 0
-    while i < payload.len() {
-        out.push(payload[i])
-        i = i + 1
-    }
+    out.push_bytes(payload)
     .Some(out)
 }
 
@@ -262,12 +258,8 @@ pub fn wire_parse_frame(buf: [u8]) -> Option<WireFrame> {
     if !wire_frame_header_valid(buf) { return .None }
     let payload_len = wire_rd_u32_le(buf, 12).to_u64()
     if buf.len() < WIRE_FRAME_HEADER_BYTES + payload_len { return .None }
-    let payload: Vec<u8> = []
-    let i: u64 = 0
-    while i < payload_len {
-        payload.push(buf[WIRE_FRAME_HEADER_BYTES + i])
-        i = i + 1
-    }
+    let payload = buf[WIRE_FRAME_HEADER_BYTES
+        ..WIRE_FRAME_HEADER_BYTES + payload_len].to_vec()
     .Some(WireFrame { frame_type: buf[4], seq: wire_rd_u32_le(buf, 8), payload })
 }
 
@@ -284,14 +276,10 @@ pub fn wire_frame_header_valid(buf: [u8]) -> bool {
 
 pub fn wire_hello_payload(pid: u32, nonce: [u8]) -> Option<Vec<u8>> {
     if nonce.len() != 16 { return .None }
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity(24)
     wire_push_u32_le(mut out, WIRE_PROTO_VERSION)
     wire_push_u32_le(mut out, pid)
-    let i: u64 = 0
-    while i < 16 {
-        out.push(nonce[i])
-        i = i + 1
-    }
+    out.push_bytes(nonce)
     .Some(out)
 }
 
@@ -329,13 +317,9 @@ pub fn wire_error_payload(stage: u32, win32_error: u32) -> Vec<u8> {
 // avoid copying 4 MiB, this builder is the canonical layout + test
 // fixture shape).
 pub fn wire_chunk_payload(first_record: u64, records: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity(8 + records.len())
     wire_push_u64_le(mut out, first_record)
-    let i: u64 = 0
-    while i < records.len() {
-        out.push(records[i])
-        i = i + 1
-    }
+    out.push_bytes(records)
     out
 }
 
@@ -412,11 +396,7 @@ pub fn wire_frame_stream_new() -> WireFrameStream {
 pub fn wire_frame_stream_feed(mut fs: WireFrameStream, data: [u8]) -> Vec<WireFrame> {
     let out: Vec<WireFrame> = []
     if fs.failed { return out }
-    let i: u64 = 0
-    while i < data.len() {
-        fs.buf.push(data[i])
-        i = i + 1
-    }
+    fs.buf.push_bytes(data)
     while true {
         if fs.buf.len() < WIRE_FRAME_HEADER_BYTES { break }
         if !wire_frame_header_valid(fs.buf) {
@@ -427,15 +407,10 @@ pub fn wire_frame_stream_feed(mut fs: WireFrameStream, data: [u8]) -> Vec<WireFr
         if fs.buf.len() < WIRE_FRAME_HEADER_BYTES + payload_len { break }
         match wire_parse_frame(fs.buf) {
             .Some(frame) => {
-                // Drop consumed bytes.
-                let rest: Vec<u8> = []
-                let j = WIRE_FRAME_HEADER_BYTES + payload_len
-                while j < fs.buf.len() {
-                    rest.push(fs.buf[j])
-                    j = j + 1
-                }
-                fs.buf = rest
-                if !wire_frame_stream_accept(mut fs, frame.clone()) {
+                // Drop consumed bytes (bulk slice copy of the tail).
+                fs.buf = fs.buf.slice(WIRE_FRAME_HEADER_BYTES + payload_len,
+                    fs.buf.len())
+                if !wire_frame_stream_accept(mut fs, frame) {
                     fs.failed = true
                     break
                 }
@@ -621,18 +596,14 @@ test "stream reassembly split and batched" {
     match wire_hello_payload(100u32, nonce) {
         .Some(p) => match wire_encode_frame(WIRE_FRAME_HELLO, 0u32, p) {
             .Some(f) => {
-                let i: u64 = 0
-                while i < f.len() { wire.push(f[i])
-                    i = i + 1 } }
+                wire.push_bytes(f) }
             .None => assert false
         }
         .None => assert false
     }
     match wire_encode_frame(WIRE_FRAME_VOLUME_INFO, 0u32, [1u8, 2u8]) {
         .Some(f) => {
-                let i: u64 = 0
-                while i < f.len() { wire.push(f[i])
-                    i = i + 1 } }
+                wire.push_bytes(f) }
         .None => assert false
     }
     // One chunk: first_record 0 + 1024 record bytes.
@@ -645,16 +616,12 @@ test "stream reassembly split and batched" {
     }
     match wire_encode_frame(WIRE_FRAME_MFT_CHUNK, 1u32, chunk) {
         .Some(f) => {
-                let i: u64 = 0
-                while i < f.len() { wire.push(f[i])
-                    i = i + 1 } }
+                wire.push_bytes(f) }
         .None => assert false
     }
     match wire_encode_frame(WIRE_FRAME_END, 0u32, wire_end_payload(1, 1024, 0u32)) {
         .Some(f) => {
-                let i: u64 = 0
-                while i < f.len() { wire.push(f[i])
-                    i = i + 1 } }
+                wire.push_bytes(f) }
         .None => assert false
     }
     // Feed one byte at a time: header splits must reassemble.

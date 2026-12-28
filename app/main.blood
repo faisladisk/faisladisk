@@ -683,23 +683,45 @@ fn fast_attempt(p: Parsed) -> FastAttempt needs { ParentKernel32, ParentShim, st
         parent_debug("record_size_zero", 0u32)
         return FastAttempt { notice_key: "error.fast_unavailable" }
     }
-    let records: Vec<MftRecord> = []
+    // Parse straight into the retained vector: no chunk clone, no
+    // per-record clone, fixup in place on each disposable chunk.
+    // Empty (1) / not-in-use (5) records are deleted slots, not scan
+    // skips; dropping them during parse keeps skipped meaningful.
+    let records: Vec<MftRecord> = Vec.with_capacity(outcome.total_records)
     let first: u64 = 0
-    for chunk in outcome.chunks {
-        let parsed = mft_parse_chunk(chunk.clone(), outcome.record_size, first)
-        for rec in parsed {
-            // Empty (1) / not-in-use (5) records are deleted slots, not
-            // scan skips; dropping them keeps skipped meaningful.
-            if rec.ok || (rec.skip != 1 && rec.skip != 5) {
-                records.push(rec.clone())
-            }
-        }
-        first = first + chunk.len() / outcome.record_size
+    for chunk in mut outcome.chunks {
+        let chunk_records = chunk.len() / outcome.record_size
+        mft_parse_chunk_into(mut records, mut chunk, outcome.record_size,
+            first, true)
+        first = first + chunk_records
     }
     let unresolved_ext = mft_merge_extensions(mut records)
     parent_debug_value("mft_unresolved_extensions", unresolved_ext)
+    // Merged extension records are part of their base item; drop them
+    // so build never sees (or counts) them. Unresolved ones are
+    // dropped too -- the gate below falls back on unresolved_ext > 0
+    // before any number is reported. Pop/reverse moves records
+    // instead of deep-cloning them, preserving order.
+    let kept: Vec<MftRecord> = Vec.with_capacity(records.len())
+    let dropped_ext: u64 = 0
+    while records.len() > 0 {
+        let rec = records.pop() ?? MftRecord {}
+        if rec.is_extension {
+            dropped_ext = dropped_ext + 1
+        } else {
+            kept.push(move rec)
+        }
+    }
+    kept.reverse()
+    records = kept
+    parent_debug_value("mft_extension_records", dropped_ext)
     let m = mft_build(records, comps, p.path.clone(), p.top)
     parent_debug_value("mft_attr_list_records", m.attr_list_records)
+    parent_debug_value("mft_unreadable_records", m.unreadable_records)
+    parent_debug_value("mft_duplicate_records", m.duplicate_records)
+    parent_debug_value("mft_orphan_links", m.orphan_links)
+    parent_debug_value("mft_cycle_links", m.cycle_links)
+    parent_debug_value("mft_records_seen", m.records_seen)
     if !m.ok || !m.root_found || unresolved_ext > 0 {
         parent_debug_value("mft_build_gate", m.attr_list_records)
         parent_debug_value("mft_root_found", if m.root_found { 1 } else { 0 })
