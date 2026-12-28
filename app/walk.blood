@@ -1,0 +1,252 @@
+namespace faisladisk
+
+// FaislaDisk walker module (Sprint 2, Lane 1): reusable folder-walk engine.
+// Adapted from spikes/walk/main.blood (parity-exact vs synthetic manifest).
+// Read-only. Symlinks/reparse points are leaves, never followed or opened.
+// Sizes are LOGICAL bytes (Stat.len); allocated-on-disk needs Win32 FFI / MFT
+// and is never fabricated here (FR-02). Public API: see WALK_API.md.
+// Sibling file in package faisladisk, same namespace as main.blood
+// (blood guide style: internal files keep the parent namespace; siblings
+// call by short name). Public names are Walk*/walk_* prefixed.
+
+pub struct WalkEntry {
+    pub path: str
+    pub size: u64
+}
+
+pub struct WalkDirTotal {
+    pub path: str
+    pub size: u64
+    pub files: u64
+}
+
+pub struct WalkSummary {
+    pub root: str
+    pub ok: bool
+    pub files: u64
+    pub unique_files: u64
+    pub dirs: u64
+    pub symlinks: u64
+    pub others: u64
+    pub skipped: u64
+    pub zero_byte_files: u64
+    pub hardlink_aliases: u64
+    pub apparent_bytes: u64
+    pub unique_bytes: u64
+    pub elapsed_ms: u64
+    pub largest: Vec<WalkEntry>
+    pub top_folders: Vec<WalkDirTotal>
+}
+
+// Internal scan state; not part of the public API.
+struct WalkState {
+    top_n: u64
+    files: u64 = 0
+    dirs: u64 = 0
+    symlinks: u64 = 0
+    others: u64 = 0
+    skipped: u64 = 0
+    zero_byte_files: u64 = 0
+    hardlink_aliases: u64 = 0
+    apparent_bytes: u64 = 0
+    unique_bytes: u64 = 0
+    seen_ids: std.Set<str> = std.Set.new<str>()
+    largest: Vec<WalkEntry> = []
+    dir_totals: Vec<WalkDirTotal> = []
+}
+
+fn walk_effective_top(top_n: u64) -> u64 {
+    if top_n > 1000 {
+        1000
+    } else {
+        top_n
+    }
+}
+
+// Bounded top-N: never retain every file (memory budget, ARCHITECTURE §5).
+fn walk_consider_largest(mut w: WalkState, move path: str, size: u64) {
+    if w.top_n == 0 {
+        return
+    }
+    if w.largest.len() < w.top_n {
+        w.largest.push(WalkEntry { path, size })
+        return
+    }
+    let min_i: u64 = 0
+    let i: u64 = 1
+    while i < w.largest.len() {
+        if w.largest[i].size < w.largest[min_i].size {
+            min_i = i
+        }
+        i = i + 1
+    }
+    if size > w.largest[min_i].size {
+        w.largest[min_i] = WalkEntry { path, size }
+    }
+}
+
+fn walk_file_id_key(st: std.sys.Stat) -> Option<str> {
+    match st.file_id() {
+        .Some(id) => .Some("${id.dev}:${id.low}:${id.high}"),
+        .None => .None,
+    }
+}
+
+// Account one regular file. Apparent counts every name; unique counts each
+// file_id once (hardlink dedup). Files with no file_id count in both.
+fn walk_account_file(mut w: WalkState, path: str, st: std.sys.Stat) {
+    w.files = w.files + 1
+    if st.len == 0 {
+        w.zero_byte_files = w.zero_byte_files + 1
+    }
+    w.apparent_bytes = w.apparent_bytes + st.len
+    let counted_unique = match walk_file_id_key(st) {
+        .Some(key) => w.seen_ids.insert(key),
+        .None => true,
+    }
+    if counted_unique {
+        w.unique_bytes = w.unique_bytes + st.len
+    } else {
+        w.hardlink_aliases = w.hardlink_aliases + 1
+    }
+    walk_consider_largest(mut w, move path.clone(), st.len)
+}
+
+fn walk_join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+// Recursive scan. Returns (apparent logical bytes, file count) of subtree.
+// Unreadable dirs/entries are skipped+counted, never fatal.
+fn walk_scan_dir(mut w: WalkState, move dir: str, is_root: bool) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            w.skipped = w.skipped + 1
+            return (0, 0)
+        }
+    }
+    let subtree_bytes: u64 = 0
+    let subtree_files: u64 = 0
+    for e in entries {
+        let path = walk_join_path(dir, e.name)
+        let st = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { .. } => {
+                w.skipped = w.skipped + 1
+                continue
+            }
+        }
+        match st.kind {
+            .File => {
+                walk_account_file(mut w, path, st)
+                subtree_bytes = subtree_bytes + st.len
+                subtree_files = subtree_files + 1
+            }
+            .Dir => {
+                w.dirs = w.dirs + 1
+                let (child_bytes, child_files) = walk_scan_dir(mut w, move path, false)
+                subtree_bytes = subtree_bytes + child_bytes
+                subtree_files = subtree_files + child_files
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+    }
+    if !is_root {
+        w.dir_totals.push(WalkDirTotal { path: dir, size: subtree_bytes, files: subtree_files })
+    }
+    (subtree_bytes, subtree_files)
+}
+
+fn walk_finish(move w: WalkState, move root: str, ok: bool, elapsed_ms: u64) -> WalkSummary {
+    let largest = w.largest
+    largest.sort_by { (a: WalkEntry, b: WalkEntry) -> std.Ordering => b.size.cmp(a.size) }
+    let folders = w.dir_totals
+    folders.sort_by { (a: WalkDirTotal, b: WalkDirTotal) -> std.Ordering => b.size.cmp(a.size) }
+    let top_folders: Vec<WalkDirTotal> = []
+    for d in folders {
+        if top_folders.len() >= w.top_n {
+            break
+        }
+        top_folders.push(d.clone())
+    }
+    WalkSummary {
+        root,
+        ok,
+        files: w.files,
+        unique_files: w.files - w.hardlink_aliases,
+        dirs: w.dirs,
+        symlinks: w.symlinks,
+        others: w.others,
+        skipped: w.skipped,
+        zero_byte_files: w.zero_byte_files,
+        hardlink_aliases: w.hardlink_aliases,
+        apparent_bytes: w.apparent_bytes,
+        unique_bytes: w.unique_bytes,
+        elapsed_ms,
+        largest,
+        top_folders,
+    }
+}
+
+// Scan a root that may be a dir, a single file, or a symlink leaf.
+// ok=false only if the root itself cannot be stat'ed. See WALK_API.md.
+pub fn walk_scan(root: str, top_n: u64) -> WalkSummary needs { std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let w = WalkState { top_n: walk_effective_top(top_n) }
+    let st = try { std.sys.Fs.stat(root)? } catch {
+        std.sys.IoError { .. } => {
+            return walk_finish(move w, root.clone(), false, timer.elapsed_ms())
+        }
+    }
+    match st.kind {
+        .Dir => {
+            let _ = walk_scan_dir(mut w, move root.clone(), true)
+        }
+        .File => {
+            walk_account_file(mut w, root.clone(), st)
+        }
+        .Symlink => {
+            w.symlinks = w.symlinks + 1
+        }
+        .Other => {
+            w.others = w.others + 1
+        }
+    }
+    walk_finish(move w, root.clone(), true, timer.elapsed_ms())
+}
+
+test "walk join path" {
+    assert walk_join_path("/tmp/a", "b.txt") == "/tmp/a/b.txt"
+    assert walk_join_path("/tmp/a/", "b.txt") == "/tmp/a/b.txt"
+}
+
+test "walk effective top caps at 1000" {
+    assert walk_effective_top(0) == 0
+    assert walk_effective_top(30) == 30
+    assert walk_effective_top(100000) == 1000
+}
+
+test "walk consider largest is bounded and keeps biggest" {
+    let w = WalkState { top_n: 2 }
+    walk_consider_largest(mut w, "a", 10)
+    walk_consider_largest(mut w, "b", 30)
+    walk_consider_largest(mut w, "c", 20)
+    walk_consider_largest(mut w, "d", 5)
+    assert w.largest.len() == 2
+    let total = w.largest[0].size + w.largest[1].size
+    assert total == 50
+}
+
+test "walk consider largest with top 0 retains nothing" {
+    let w = WalkState { top_n: 0 }
+    walk_consider_largest(mut w, "a", 10)
+    assert w.largest.len() == 0
+}

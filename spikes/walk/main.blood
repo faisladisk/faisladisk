@@ -1,0 +1,233 @@
+namespace walk
+
+// FaislaDisk Sprint 1 spike: recursive folder-walk scan engine in Blood.
+// Read-only. Symlinks/reparse points are leaves, never followed.
+// Sizes are LOGICAL bytes (Stat.len); allocated-on-disk needs Win32 FFI / MFT.
+// Scan logic is kept in separated functions so it can merge into app/ src/scan.
+
+pub struct FileEntry {
+    path: str
+    size: u64
+}
+
+pub struct DirTotal {
+    path: str
+    size: u64
+    files: u64
+}
+
+pub struct Walker {
+    files: u64 = 0
+    dirs: u64 = 0
+    symlinks: u64 = 0
+    others: u64 = 0
+    skipped: u64 = 0
+    zero_byte: u64 = 0
+    hardlink_aliases: u64 = 0
+    apparent_bytes: u64 = 0
+    unique_bytes: u64 = 0
+    seen_ids: std.Set<str> = std.Set.new<str>()
+    largest: std.Vec<FileEntry> = []
+    dir_totals: std.Vec<DirTotal> = []
+}
+
+pub fn Walker.new() -> Walker {
+    Walker {}
+}
+
+// Bounded top-10: never retain every file (memory budget, ARCHITECTURE §5).
+fn consider_largest(mut w: Walker, move path: str, size: u64) {
+    if w.largest.len() < 10 {
+        w.largest.push(FileEntry { path, size })
+        return
+    }
+    let min_i: u64 = 0
+    let i: u64 = 1
+    while i < w.largest.len() {
+        if w.largest[i].size < w.largest[min_i].size {
+            min_i = i
+        }
+        i = i + 1
+    }
+    if size > w.largest[min_i].size {
+        w.largest[min_i] = FileEntry { path, size }
+    }
+}
+
+fn file_id_key(st: std.sys.Stat) -> Option<str> {
+    match st.file_id() {
+        .Some(id) => .Some("${id.dev}:${id.low}:${id.high}"),
+        .None => .None,
+    }
+}
+
+// Account one regular file. Apparent counts every name; unique counts each
+// file_id once (hardlink dedup). Files with no file_id count in both.
+fn account_file(mut w: Walker, path: str, st: std.sys.Stat) {
+    w.files = w.files + 1
+    if st.len == 0 {
+        w.zero_byte = w.zero_byte + 1
+    }
+    w.apparent_bytes = w.apparent_bytes + st.len
+    let counted_unique = match file_id_key(st) {
+        .Some(key) => w.seen_ids.insert(key),
+        .None => true,
+    }
+    if counted_unique {
+        w.unique_bytes = w.unique_bytes + st.len
+    } else {
+        w.hardlink_aliases = w.hardlink_aliases + 1
+    }
+    consider_largest(mut w, move path.clone(), st.len)
+}
+
+fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+// Recursive scan. Returns (apparent logical bytes, file count) of subtree.
+// Unreadable dirs/entries are skipped+counted, never fatal.
+fn scan_dir(mut w: Walker, move dir: str, is_root: bool) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            w.skipped = w.skipped + 1
+            return (0, 0)
+        }
+    }
+    let subtree_bytes: u64 = 0
+    let subtree_files: u64 = 0
+    for e in entries {
+        let path = join_path(dir, e.name)
+        let st = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { .. } => {
+                w.skipped = w.skipped + 1
+                continue
+            }
+        }
+        match st.kind {
+            .File => {
+                account_file(mut w, path, st)
+                subtree_bytes = subtree_bytes + st.len
+                subtree_files = subtree_files + 1
+            }
+            .Dir => {
+                w.dirs = w.dirs + 1
+                let (child_bytes, child_files) = scan_dir(mut w, move path, false)
+                subtree_bytes = subtree_bytes + child_bytes
+                subtree_files = subtree_files + child_files
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+    }
+    if !is_root {
+        w.dir_totals.push(DirTotal { path: dir, size: subtree_bytes, files: subtree_files })
+    }
+    (subtree_bytes, subtree_files)
+}
+
+// Scan a root that may be a dir, a single file, or a symlink leaf.
+// Returns false if the root itself cannot be stat'ed.
+pub fn scan_root(mut w: Walker, root: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(root)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    match st.kind {
+        .Dir => {
+            let _ = scan_dir(mut w, move root.clone(), true)
+            true
+        }
+        .File => {
+            account_file(mut w, root, st)
+            true
+        }
+        .Symlink => {
+            w.symlinks = w.symlinks + 1
+            true
+        }
+        .Other => {
+            w.others = w.others + 1
+            true
+        }
+    }
+}
+
+fn report(move w: Walker, root: str, elapsed_ms: u64) -> str {
+    let out = ""
+    out.push("root=$root\n")
+    out.push("files=${w.files}\n")
+    out.push("unique_files=${w.files - w.hardlink_aliases}\n")
+    out.push("dirs=${w.dirs}\n")
+    out.push("symlinks=${w.symlinks}\n")
+    out.push("others=${w.others}\n")
+    out.push("skipped=${w.skipped}\n")
+    out.push("zero_byte_files=${w.zero_byte}\n")
+    out.push("hardlink_aliases=${w.hardlink_aliases}\n")
+    out.push("logical_bytes_apparent=${w.apparent_bytes}\n")
+    out.push("logical_bytes_unique=${w.unique_bytes}\n")
+    out.push("elapsed_ms=$elapsed_ms\n")
+    out.push("largest_files:\n")
+    let largest = w.largest
+    largest.sort_by { (a: FileEntry, b: FileEntry) -> std.Ordering => b.size.cmp(a.size) }
+    for f in largest {
+        out.push("  ${f.size}\t${f.path}\n")
+    }
+    out.push("largest_folders:\n")
+    let folders = w.dir_totals
+    folders.sort_by { (a: DirTotal, b: DirTotal) -> std.Ordering => b.size.cmp(a.size) }
+    let shown: u64 = 0
+    for d in folders {
+        if shown >= 10 {
+            break
+        }
+        out.push("  ${d.size}\t${d.files} files\t${d.path}\n")
+        shown = shown + 1
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: walk <path>")
+            return 2
+        }
+        let root = args[0]
+        let timer = std.time.Timer.start()
+        let w = Walker.new()
+        let ok = scan_root(mut w, root)
+        if !ok {
+            std.sys.Stdio.eprintln("error: cannot access $root")
+            return 2
+        }
+        let elapsed = timer.elapsed_ms()
+        let skipped = w.skipped
+        std.sys.Stdio.write_out(report(move w, root, elapsed))?
+        if skipped > 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+test "walker starts empty" {
+    let w = Walker.new()
+    assert w.files == 0
+    assert w.apparent_bytes == 0
+    assert w.unique_bytes == 0
+}
+
+test "join path" {
+    assert join_path("/tmp/a", "b.txt") == "/tmp/a/b.txt"
+    assert join_path("/tmp/a/", "b.txt") == "/tmp/a/b.txt"
+}

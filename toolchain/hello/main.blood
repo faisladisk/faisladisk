@@ -1,0 +1,39 @@
+namespace hello
+
+pub fn greet() -> str {
+    "hello from hello\n"
+}
+
+fn kind_name(k: std.sys.FileKind) -> str {
+    match k {
+        .File => "file",
+        .Dir => "dir",
+        .Symlink => "symlink",
+        .Other => "other",
+    }
+}
+
+pub fn probe(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    let entries = std.sys.Fs.list(dir)?
+    out.push("entries=${entries.len()}\n")
+    for e in entries {
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path)?
+        let fid = match st.file_id() {
+            .Some(id) => "dev=${id.dev} low=${id.low} high=${id.high}",
+            .None => "none",
+        }
+        out.push("${e.name} kind=${kind_name(e.kind)} len=${st.len} inode=${st.inode} nlink=${st.nlink} file_id=[$fid]\n")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(greet())?
+    std.sys.Stdio.write_out(probe(".")?)?
+}
+
+test "greets" {
+    assert greet() == "hello from hello\n"
+}

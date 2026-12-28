@@ -1,0 +1,5 @@
+Package {
+    name: "walk"
+    version: "0.1.0"
+    entry: "walk.main"
+}

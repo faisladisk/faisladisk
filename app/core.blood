@@ -1,0 +1,487 @@
+// FaislaDisk core verdict engine — app module (Sprint 2, Lane 2).
+// Ported from spikes/core/main.blood; rule order + tests preserved.
+// Public API: see app/CORE_API.md. Internal helpers are core_-prefixed
+// to avoid sibling-file name collisions in the faisladisk namespace.
+// Reference: src/core/verdict.py (50 rules, first match wins, order is semantic).
+// Per ADR-006 core emits rule_id as the i18n reason key; prose lives in locales/.
+namespace faisladisk
+
+@derive(Copy, Eq, Show) pub enum CoreKind { Safe, Review, DoNotDelete }
+@derive(Copy, Eq, Show) pub enum CoreConfidence { High, Medium, Low }
+
+pub struct CoreItem {
+    path: str,
+    age_days: i64 = -1,
+    is_reparse: bool = false,
+    is_cloud: bool = false,
+}
+
+pub struct CoreInternalResult {
+    verdict: CoreKind,
+    confidence: CoreConfidence,
+    rule: str,
+}
+
+fn core_res(v: CoreKind, c: CoreConfidence, rule: str) -> CoreInternalResult {
+    CoreInternalResult { verdict: v, confidence: c, rule: rule.clone() }
+}
+
+// ---- canonicalisation -------------------------------------------------------
+
+fn core_lower(s: str) -> str {
+    // ASCII case-fold; non-ASCII (e.g. Urdu filenames) passes through untouched.
+    let t = s.replace("A", "a").replace("B", "b").replace("C", "c").replace("D", "d")
+    t = t.replace("E", "e").replace("F", "f").replace("G", "g").replace("H", "h")
+    t = t.replace("I", "i").replace("J", "j").replace("K", "k").replace("L", "l")
+    t = t.replace("M", "m").replace("N", "n").replace("O", "o").replace("P", "p")
+    t = t.replace("Q", "q").replace("R", "r").replace("S", "s").replace("T", "t")
+    t = t.replace("U", "u").replace("V", "v").replace("W", "w").replace("X", "x")
+    t.replace("Y", "y").replace("Z", "z")
+}
+
+fn core_rstrip_dots(s: str) -> str {
+    let t = s.trim()
+    loop (cur: str = t) {
+        if cur.len() > 0 && (cur.ends_with(".") || cur.ends_with(" ")) {
+            continue(cur[0..cur.len() - 1].clone())
+        } else {
+            break cur
+        }
+    }
+}
+
+fn core_is_drive(seg: str) -> bool {
+    seg.len() == 2 && seg.ends_with(":")
+}
+
+/// Canonical core_segments: core_lower-case, \\?\/\\. prefix stripped, / -> \, lexical
+/// ./.. resolved (never above drive), trailing dots/spaces stripped per segment.
+pub fn core_segments(path: str) -> Vec<str> {
+    let p = path.trim().replace("/", "\\")
+    let body = if p.starts_with("\\\\?\\") || p.starts_with("\\\\.\\") {
+        p[4..p.len()].clone()
+    } else {
+        p
+    }
+    let out: Vec<str> = Vec.new()
+    for raw in body.split("\\") {
+        let seg = core_rstrip_dots(core_lower(raw))
+        if core_lower(raw).trim() == ".." {
+            if out.len() > 0 && !core_is_drive(out[out.len() - 1]) {
+                let _ = out.pop() ?? ""
+            }
+        } else if seg == "" || seg == "." {
+            // skip empty / current-dir
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+pub fn core_canonicalise(path: str) -> str {
+    std.text.join(core_segments(path), "\\")
+}
+
+// ---- segment predicates -----------------------------------------------------
+
+fn core_has1(segs: Vec<str>, a: str) -> bool {
+    for s in segs {
+        if s == a { return true }
+    }
+    false
+}
+
+fn core_has2(segs: Vec<str>, a: str, b: str) -> bool {
+    if segs.len() < 2 { return false }
+    for i in 0..segs.len() - 1 {
+        if segs[i] == a && segs[i + 1] == b { return true }
+    }
+    false
+}
+
+fn core_has3(segs: Vec<str>, a: str, b: str, c: str) -> bool {
+    if segs.len() < 3 { return false }
+    for i in 0..segs.len() - 2 {
+        if segs[i] == a && segs[i + 1] == b && segs[i + 2] == c { return true }
+    }
+    false
+}
+
+fn core_root_start(segs: Vec<str>) -> u64 {
+    if segs.len() > 0 && core_is_drive(segs[0]) { 1 } else { 0 }
+}
+
+/// Anchored at drive root: C:\Windows\... but NOT AppData\...\Microsoft\Windows.
+fn core_at_root1(segs: Vec<str>, a: str) -> bool {
+    let i = core_root_start(segs)
+    segs.len() > i && segs[i] == a
+}
+
+fn core_at_root2(segs: Vec<str>, a: str, b: str) -> bool {
+    let i = core_root_start(segs)
+    segs.len() > i + 1 && segs[i] == a && segs[i + 1] == b
+}
+
+fn core_name_of(segs: Vec<str>) -> str {
+    if segs.len() == 0 { "" } else { segs[segs.len() - 1].clone() }
+}
+
+fn core_ext_of(segs: Vec<str>) -> str {
+    let parts = core_name_of(segs).split(".")
+    if parts.len() < 2 || (parts.len() == 2 && parts[0] == "") {
+        ""
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+fn core_ext_in(segs: Vec<str>, a: str, b: str, c: str, d: str) -> bool {
+    let e = core_ext_of(segs)
+    e == a || e == b || e == c || e == d
+}
+
+// ---- verdict engine (rule order mirrors verdict.py) -------------------------
+
+pub fn core_verdict_item(item: CoreItem) -> CoreInternalResult {
+    let s = core_segments(item.path)
+    let name = core_name_of(s)
+    let dnd = CoreKind.DoNotDelete
+    let rev = CoreKind.Review
+    let safe = CoreKind.Safe
+    let hi = CoreConfidence.High
+    let med = CoreConfidence.Medium
+    let lo = CoreConfidence.Low
+
+    // 0. Drive root / NTFS metadata / paging files
+    if s.len() == 1 && core_is_drive(s[0]) { return core_res(dnd, hi, "drive-root") }
+    if name == "$$mft" || name == "$$logfile" || name == "$$bitmap" || name == "$$boot"
+        || name == "$$badclus" || name == "$$secure" || name == "$$usnjrnl" || core_has1(s, "$$extend") {
+        return core_res(dnd, hi, "ntfs-metadata")
+    }
+    if name == "pagefile.sys" || name == "swapfile.sys" || name == "hiberfil.sys" {
+        return core_res(dnd, hi, "pagefile-hiberfil")
+    }
+    if name == "memory.dmp" || core_at_root2(s, "windows", "minidump") {
+        return core_res(safe, med, "crash-dump")
+    }
+
+    // 1. Protected system trees (anchored)
+    if core_at_root2(s, "windows", "winsxs") { return core_res(dnd, hi, "winsxs") }
+    if core_at_root2(s, "windows", "softwaredistribution") { return core_res(rev, hi, "windows-update-cache") }
+    if core_at_root2(s, "windows", "temp") { return core_res(rev, hi, "windows-temp") }
+    if core_at_root1(s, "windows") { return core_res(dnd, hi, "windows-tree") }
+    if core_at_root1(s, "program files") || core_at_root1(s, "program files (x86)") {
+        return core_res(dnd, hi, "program-files")
+    }
+    if core_at_root1(s, "programdata") { return core_res(dnd, hi, "programdata") }
+    if core_at_root1(s, "system volume information") { return core_res(dnd, hi, "system-volume-info") }
+    if core_at_root1(s, "$$recycle.bin") || core_at_root1(s, "recycler") { return core_res(dnd, hi, "recycle-bin-store") }
+    if core_at_root1(s, "recovery") || core_at_root1(s, "efi") || name == "bootmgr" || name == "bootnxt" {
+        return core_res(dnd, hi, "recovery-efi-boot")
+    }
+    if core_at_root1(s, "windows.old") { return core_res(rev, hi, "windows-old") }
+    if core_at_root1(s, "$$winreagent") || core_at_root1(s, "esd") || core_at_root1(s, "windows10upgrade") {
+        return core_res(rev, med, "upgrade-leftovers")
+    }
+
+    // 2. Identity / secrets / profile-critical
+    if (name == "ntuser.dat" || name == "usrclass.dat" || name == "sam" || name == "security")
+        && (core_has1(s, "users") || core_has1(s, "config")) {
+        return core_res(dnd, hi, "registry-hive")
+    }
+    if core_has1(s, ".ssh") || core_has1(s, ".gnupg") { return core_res(dnd, hi, "ssh-gnupg-keys") }
+    if core_has2(s, "microsoft", "credentials") || core_has2(s, "microsoft", "vault")
+        || core_has2(s, "microsoft", "protect") {
+        return core_res(dnd, hi, "credentials-vault")
+    }
+    if (core_has3(s, "appdata", "roaming", "microsoft") || core_has3(s, "appdata", "local", "microsoft"))
+        && !core_has1(s, "cache") && !name.starts_with("thumbcache") && !name.starts_with("iconcache") {
+        return core_res(dnd, med, "appdata-microsoft")
+    }
+    if (core_has3(s, "google", "chrome", "user data") || core_has3(s, "mozilla", "firefox", "profiles")
+        || core_has3(s, "microsoft", "edge", "user data") || core_has1(s, "bravesoftware"))
+        && !core_has1(s, "cache") {
+        return core_res(rev, hi, "browser-profile")
+    }
+    if core_has1(s, ".git") { return core_res(rev, hi, "git-repo") }
+    if item.is_cloud { return core_res(rev, hi, "cloud-placeholder") }
+    if item.is_reparse { return core_res(rev, hi, "reparse-point") }
+    if core_ext_in(s, "vhdx", "vhd", "vmdk", "vdi") || core_ext_of(s) == "qcow2" {
+        return core_res(rev, hi, "vm-disk")
+    }
+    if core_has1(s, "onedrive") { return core_res(rev, med, "onedrive-tree") }
+
+    // 3. Safe caches / temp / reinstallable dev artefacts
+    if core_has3(s, "appdata", "local", "temp") || (name == "temp" && core_has1(s, "users") && core_has1(s, "appdata")) {
+        return core_res(safe, hi, "user-temp")
+    }
+    if core_has3(s, "microsoft", "windows", "explorer")
+        && (name.starts_with("thumbcache") || name.starts_with("iconcache")) {
+        return core_res(safe, hi, "thumbnail-icon-cache")
+    }
+    if core_has1(s, "cache") && (core_has1(s, "chrome") || core_has1(s, "edge") || core_has1(s, "firefox") || core_has1(s, "brave")) {
+        return core_res(safe, med, "browser-cache")
+    }
+    if core_has2(s, "steam", "shadercache") || core_has2(s, "steamapps", "shadercache") {
+        return core_res(safe, med, "steam-shader-cache")
+    }
+    if (core_has1(s, "cache") || core_has1(s, ".cache") || core_has1(s, "caches") || core_has1(s, "code cache")
+        || core_has1(s, "gpucache") || core_has1(s, "shadercache")) && core_has1(s, "appdata") {
+        return core_res(safe, med, "generic-cache-dir")
+    }
+    if core_has1(s, "node_modules") { return core_res(safe, med, "node-modules") }
+    if core_has1(s, "__pycache__") || core_has1(s, ".pytest_cache") || name == ".venv" || name == "venv" {
+        return core_res(safe, med, "python-cache-venv")
+    }
+    if core_has1(s, ".npm") || core_has2(s, ".yarn", "cache") || core_has2(s, "pip", "cache")
+        || core_has2(s, ".nuget", "packages") || core_has2(s, ".gradle", "caches")
+        || core_has2(s, ".cargo", "registry") {
+        return core_res(safe, med, "package-caches")
+    }
+    if (name == "target" || name == "build" || name == "dist" || name == "out"
+        || name == "bin" || name == "obj") && !core_at_root1(s, "windows") {
+        return core_res(rev, med, "build-output")
+    }
+    if core_ext_in(s, "log", "tmp", "temp", "dmp") && item.age_days > 30 {
+        return core_res(safe, lo, "old-logs")
+    }
+
+    // 4. Games / SDKs (uninstall, don't hand-delete)
+    if core_has2(s, "steamapps", "common") { return core_res(rev, hi, "steam-library") }
+    if core_has1(s, "xboxgames") || core_has1(s, "windowsapps") { return core_res(rev, hi, "xbox-games") }
+    if core_has2(s, "android", "sdk") || core_has2(s, ".android", "avd") {
+        return core_res(rev, med, "android-sdk-emulator")
+    }
+    if core_has2(s, ".vscode", "extensions") || core_has2(s, ".cursor", "extensions") {
+        return core_res(rev, med, "vscode-extensions")
+    }
+
+    // 5. Personal content heuristics
+    let installer = core_ext_in(s, "msi", "exe", "msix", "appx") || core_ext_of(s) == "appxbundle"
+    if core_has1(s, "downloads") && installer && item.age_days > 90 {
+        return core_res(safe, med, "downloads-installer-old")
+    }
+    if core_has1(s, "downloads") && installer { return core_res(rev, med, "downloads-installer") }
+    if core_has1(s, "downloads") && (core_ext_in(s, "zip", "rar", "7z", "tar") || core_ext_in(s, "gz", "iso", "img", "bz2")) {
+        return core_res(rev, med, "downloads-archive")
+    }
+    if core_has1(s, "users") && (core_has1(s, "documents") || core_has1(s, "pictures") || core_has1(s, "desktop")
+        || core_has1(s, "videos") || core_has1(s, "music") || core_has1(s, "saved games")) {
+        return core_res(rev, hi, "personal-folders")
+    }
+    if core_has1(s, "downloads") { return core_res(rev, med, "downloads-generic") }
+    if core_has1(s, "appdata") { return core_res(rev, med, "appdata-generic") }
+    if core_ext_in(s, "mp4", "mkv", "avi", "mov") || core_ext_in(s, "mp3", "flac", "wav", "jpg")
+        || core_ext_in(s, "jpeg", "png", "heic", "raw") || core_ext_of(s) == "psd" {
+        return core_res(rev, med, "media-file")
+    }
+    if core_ext_in(s, "bak", "backup", "old", "orig") { return core_res(rev, med, "backup-file") }
+    if core_ext_in(s, "zip", "rar", "7z", "tar") || core_ext_in(s, "gz", "iso", "img", "bz2") {
+        return core_res(rev, lo, "archive-file")
+    }
+    if s.len() == 3 && core_is_drive(s[0]) && s[1] == "users" {
+        return core_res(rev, hi, "user-profile-root")
+    }
+    if core_has1(s, "users") { return core_res(rev, med, "users-tree") }
+
+    core_res(rev, lo, "unknown")
+}
+
+pub fn core_is_blocklisted(path: str) -> bool {
+    core_verdict_item(CoreItem { path: path.clone() }).verdict == CoreKind.DoNotDelete
+}
+
+// ---- core_format_size_mode (aggregate.py: binary KiB.. / decimal KB.., 1 decimal) ----
+
+fn core_unit_name(binary: bool, unit: u64) -> str {
+    if binary {
+        match unit {
+            0 => "B", 1 => "KiB", 2 => "MiB", 3 => "GiB", 4 => "TiB", _ => "PiB",
+        }
+    } else {
+        match unit {
+            0 => "B", 1 => "KB", 2 => "MB", 3 => "GB", 4 => "TB", _ => "PB",
+        }
+    }
+}
+
+pub fn core_format_size_mode(nbytes: u64, binary: bool) -> str {
+    let step: u64 = if binary { 1024 } else { 1000 }
+    let scaled = loop (value: u64 = nbytes, divisor: u64 = 1, unit: u64 = 0) {
+        if value >= step && unit < 5 {
+            continue(value / step, divisor * step, unit + 1)
+        } else {
+            break (divisor, unit)
+        }
+    }
+    let divisor = scaled.0
+    let unit = scaled.1
+    if unit == 0 {
+        "${nbytes} B"
+    } else {
+        // one decimal, rounded, integer math only
+        let tenths = (nbytes * 10 + divisor / 2) / divisor
+        "${tenths / 10}.${tenths % 10} ${core_unit_name(binary, unit)}"
+    }
+}
+
+
+// ---- public API (see CORE_API.md) -------------------------------------------
+
+pub struct CoreVerdict {
+    verdict: str,
+    rule: str,
+    confidence: str,
+}
+
+fn core_verdict_str(k: CoreKind) -> str {
+    match k {
+        .Safe => "safe",
+        .Review => "review",
+        .DoNotDelete => "do_not_delete",
+    }
+}
+
+fn core_confidence_str(c: CoreConfidence) -> str {
+    match c {
+        .High => "high",
+        .Medium => "medium",
+        .Low => "low",
+    }
+}
+
+pub fn verdict_for_flags(path: str, is_dir: bool, age_days: i64,
+                         is_reparse: bool, is_cloud: bool) -> CoreVerdict {
+    let _ = is_dir
+    let r = core_verdict_item(CoreItem {
+        path: path.clone(), age_days: age_days,
+        is_reparse: is_reparse, is_cloud: is_cloud,
+    })
+    CoreVerdict {
+        verdict: core_verdict_str(r.verdict),
+        rule: r.rule.clone(),
+        confidence: core_confidence_str(r.confidence),
+    }
+}
+
+pub fn verdict_for(path: str, is_dir: bool, age_days: i64) -> CoreVerdict {
+    verdict_for_flags(path, is_dir, age_days, false, false)
+}
+
+pub fn is_blocklisted(path: str) -> bool {
+    core_is_blocklisted(path)
+}
+
+pub fn format_size(bytes: u64) -> str {
+    core_format_size_mode(bytes, true)
+}
+
+pub fn format_size_decimal(bytes: u64) -> str {
+    core_format_size_mode(bytes, false)
+}
+
+pub fn canonicalise_path(path: str) -> str {
+    core_canonicalise(path)
+}
+
+// ---- tests ------------------------------------------------------------------
+
+fn core_test_v(path: str) -> CoreKind { core_verdict_item(CoreItem { path: path.clone() }).verdict }
+fn core_test_rule(path: str) -> str { core_verdict_item(CoreItem { path: path.clone() }).rule }
+
+test "canonicalisation" {
+    assert core_canonicalise("C:/Windows/System32") == "c:\\windows\\system32"
+    assert core_canonicalise("\\\\?\\C:\\Windows\\WinSxS") == "c:\\windows\\winsxs"
+    assert core_canonicalise("C:\\Users\\Zefi\\..\\..\\Windows") == "c:\\windows"
+    assert core_canonicalise("C:\\Windows. \\System32 ") == "c:\\windows\\system32"
+    assert core_canonicalise("c:\\\\windows\\\\temp") == "c:\\windows\\temp"
+}
+
+test "protected trees do-not-delete" {
+    assert core_test_v("C:\\Windows\\System32\\drivers\\etc\\hosts") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\Windows\\WinSxS\\x") == CoreKind.DoNotDelete
+    assert core_test_rule("C:\\Windows\\WinSxS\\x") == "winsxs"
+    assert core_test_v("C:\\Program Files\\App\\app.exe") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\Program Files (x86)\\App") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\System Volume Information\\x") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\$$Recycle.Bin\\S-1-5-21\\$$R123") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\pagefile.sys") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\hiberfil.sys") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\$$MFT") == CoreKind.DoNotDelete
+    assert is_blocklisted("C:\\Windows\\System32")
+    assert !is_blocklisted("C:\\Users\\Zefi\\Downloads\\x.zip")
+}
+
+test "bypass attempts still caught" {
+    assert core_test_v("c:\\WINDOWS\\system32\\evil") == CoreKind.DoNotDelete
+    assert core_test_v("\\\\?\\C:\\Windows\\System32") == CoreKind.DoNotDelete
+    assert core_test_v("C:/Windows/System32") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\Users\\Zefi\\..\\..\\Windows\\System32") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\Windows.\\System32") == CoreKind.DoNotDelete
+    assert core_test_v("C:\\Windows \\System32") == CoreKind.DoNotDelete
+}
+
+test "anchoring: appdata windows is not windows tree" {
+    let thumb = "C:\\Users\\Zefi\\AppData\\Local\\Microsoft\\Windows\\Explorer\\thumbcache_256.db"
+    assert core_test_v(thumb) == CoreKind.Safe
+    assert core_test_rule(thumb) == "thumbnail-icon-cache"
+    assert core_test_v("D:\\backup\\Windows\\old.txt") == CoreKind.Review
+}
+
+test "safe caches and dev artefacts" {
+    assert core_test_v("C:\\Users\\Zefi\\AppData\\Local\\Temp\\a.tmp") == CoreKind.Safe
+    assert core_test_v("D:\\proj\\node_modules\\react\\index.js") == CoreKind.Safe
+    assert core_test_v("D:\\proj\\src\\__pycache__\\m.pyc") == CoreKind.Safe
+    assert core_test_v("C:\\Users\\Zefi\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\f") == CoreKind.Safe
+    assert core_test_v("C:\\Windows\\Minidump\\x.dmp") == CoreKind.Safe
+}
+
+test "review defaults and personal" {
+    assert core_test_v("E:\\random\\thing.xyz") == CoreKind.Review
+    assert core_test_rule("E:\\random\\thing.xyz") == "unknown"
+    assert core_test_v("C:\\Users\\Zefi\\Documents\\cv.pdf") == CoreKind.Review
+    assert core_test_v("C:\\Users\\Zefi\\Downloads\\setup.exe") == CoreKind.Review
+    assert core_test_v("C:\\Windows\\Temp\\x.tmp") == CoreKind.Review
+    assert core_test_v("C:\\Windows.old\\Windows") == CoreKind.Review
+    assert core_test_v("D:\\repo\\.git\\objects\\ab") == CoreKind.Review
+    assert core_test_v("C:\\Users\\Zefi\\.ssh\\id_ed25519") == CoreKind.DoNotDelete
+}
+
+test "age and flag rules" {
+    let old = CoreItem { path: "C:\\Users\\Zefi\\Downloads\\setup.exe", age_days: 120 }
+    assert core_verdict_item(old).verdict == CoreKind.Safe
+    let young = CoreItem { path: "C:\\Users\\Zefi\\Downloads\\setup.exe", age_days: 10 }
+    assert core_verdict_item(young).verdict == CoreKind.Review
+    let cloud = CoreItem { path: "C:\\Users\\Zefi\\OneDrive\\big.zip", is_cloud: true }
+    assert core_verdict_item(cloud).rule == "cloud-placeholder"
+    let link = CoreItem { path: "C:\\link", is_reparse: true }
+    assert core_verdict_item(link).rule == "reparse-point"
+}
+
+test "size formatting" {
+    assert core_format_size_mode(0, true) == "0 B"
+    assert core_format_size_mode(512, true) == "512 B"
+    assert core_format_size_mode(1536, true) == "1.5 KiB"
+    assert core_format_size_mode(1536, false) == "1.5 KB"
+    assert core_format_size_mode(1073741824, true) == "1.0 GiB"
+    assert core_format_size_mode(1000000000, false) == "1.0 GB"
+    assert core_format_size_mode(1048576, true) == "1.0 MiB"
+}
+
+test "public API verdict strings" {
+    let a = verdict_for("C:\\Windows\\WinSxS\\x", true, -1)
+    assert a.verdict == "do_not_delete"
+    assert a.rule == "winsxs"
+    assert a.confidence == "high"
+    let b = verdict_for("C:\\Users\\Zefi\\AppData\\Local\\Temp\\a.tmp", false, -1)
+    assert b.verdict == "safe"
+    let c = verdict_for("E:\\random\\thing.xyz", false, -1)
+    assert c.verdict == "review"
+    assert c.rule == "unknown"
+    let d = verdict_for_flags("C:\\link", false, -1, true, false)
+    assert d.rule == "reparse-point"
+    assert format_size(1536) == "1.5 KiB"
+    assert format_size_decimal(1000000000) == "1.0 GB"
+}

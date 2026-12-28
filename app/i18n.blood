@@ -1,0 +1,235 @@
+namespace faisladisk
+
+// Embedded i18n subset for scan output (Sprint 2, Lane 5).
+// Strings copied verbatim from locales/en.json + locales/ur-roman.json
+// (165 keys each there; subset embedded here). See app/I18N_API.md.
+// Placeholders like {path} are NOT substituted by t(); callers replace them.
+
+pub fn normalize_lang(lang: str) -> str {
+    if lang == "ur-roman" || lang == "ur_roman" || lang == "ur"
+        || lang == "urdu" || lang == "roman-urdu" {
+        return "ur-roman"
+    }
+    "en"
+}
+
+fn en_str(key: str) -> str {
+    match key {
+        "app.name" => "FaislaDisk",
+        "app.tagline" => "Every file gets a verdict.",
+        "app.readonly_note" => "Read-only scan. Nothing was deleted or changed.",
+        "scan.starting" => "Scanning {path} …",
+        "scan.folder_line" => "{path}  {size} in {items} items",
+        "scan.done" => "Scanned {items} items in {seconds}s ({mode} · {engine}{admin})",
+        "scan.mode.fast" => "Fast scan",
+        "scan.mode.standard" => "Standard scan",
+        "scan.engine.mft" => "MFT",
+        "scan.engine.walk" => "folder walk",
+        "scan.admin_suffix" => " · admin",
+        "scan.top_folders" => "Largest folders",
+        "scan.top_files_hint" => "Run 'faisladisk largest {path}' to see the largest files with verdicts.",
+        "scan.unaccounted" => "Unaccounted space: {size} ({percent}) — system files, other users, or metadata not visible in this mode.",
+        "scan.skipped" => "Skipped {count} items (access denied or unreadable). Totals may be incomplete.",
+        "scan.hardlinks" => "{count} hardlinks counted once ({size} not double-counted).",
+        "scan.reparse" => "{count} links/junctions were not followed (counted as leaves).",
+        "scan.cloud_placeholders" => "{count} cloud placeholder files were measured, not downloaded.",
+        "scan.free_space_low" => "Only {free} free. The largest safe wins are usually in Downloads, Videos, and old installers.",
+        "col.size" => "SIZE",
+        "col.percent" => "%",
+        "col.items" => "ITEMS",
+        "col.path" => "PATH",
+        "col.verdict" => "VERDICT",
+        "col.reason" => "WHY",
+        "col.allocated" => "ALLOCATED",
+        "col.logical" => "LOGICAL",
+        "largest.title" => "Largest files in {path}",
+        "largest.none" => "No files match. Try a smaller --min-size or remove filters.",
+        "largest.safe_total" => "Safe to delete (your call): {size} across {count} files.",
+        "largest.review_total" => "Review first: {size} across {count} files.",
+        "largest.protected_total" => "Do not delete: {size} across {count} files.",
+        "verdict.safe" => "Safe",
+        "verdict.review" => "Review",
+        "verdict.do_not_delete" => "Do not delete",
+        "verdict.unknown" => "Unknown",
+        "verdict.safe_short" => "SAFE",
+        "verdict.review_short" => "REVIEW",
+        "verdict.do_not_delete_short" => "KEEP",
+        "error.path_not_found" => "Path not found: {path}\nCheck the spelling, or try a drive like C:\\",
+        "error.not_a_directory" => "Not a folder: {path}\nUse 'faisladisk largest' on its folder, or pass a drive/folder path.",
+        "error.access_denied" => "Access denied: {path}\nSome folders need admin rights. They were skipped; totals may be incomplete.",
+        "error.fast_needs_admin" => "Fast scan needs admin rights to read the NTFS MFT.\nFalling back to Standard scan (folder walk) — slower, same answers.\nTip: right-click Terminal → Run as administrator for Fast scan.",
+        "error.fast_not_ntfs" => "Fast scan works only on NTFS drives. {path} is {filesystem}, so Standard scan will be used.",
+        "error.bad_args" => "Unknown option: {option}\nRun 'faisladisk {command} --help' to see valid options.",
+        "error.missing_value" => "Option {option} needs a value.",
+        "error.unknown_command" => "Unknown command: {command}\nRun 'faisladisk --help' for the command list.",
+        "error.cancelled" => "Scan cancelled. Partial results above cover {items} items.",
+        "error.drive_not_ready" => "Drive not ready: {path}. It may be disconnected or locked (BitLocker).",
+        "error.internal" => "Something went wrong inside FaislaDisk ({detail}). No files were changed. Please report this with 'faisladisk doctor' output.",
+        "progress.scanning" => "Scanning… {items} items · {size} · {rate}/s",
+        "misc.total" => "Total",
+        _ => "",
+    }
+}
+
+fn ur_str(key: str) -> str {
+    match key {
+        "app.name" => "FaislaDisk",
+        "app.tagline" => "Har file ka faisla.",
+        "app.readonly_note" => "Sirf scan hua hai. Kuch delete ya tabdeel nahi hua.",
+        "scan.starting" => "{path} scan ho raha hai …",
+        "scan.folder_line" => "{path}  {items} cheezon mein {size}",
+        "scan.done" => "{items} cheezein {seconds} second mein scan huin ({mode} · {engine}{admin})",
+        "scan.mode.fast" => "Tez scan",
+        "scan.mode.standard" => "Aam scan",
+        "scan.engine.mft" => "MFT",
+        "scan.engine.walk" => "folder walk",
+        "scan.admin_suffix" => " · admin",
+        "scan.top_folders" => "Sab se bare folders",
+        "scan.top_files_hint" => "Sab se bari files faislon ke saath dekhne ke liye 'faisladisk largest {path}' chalaye.",
+        "scan.unaccounted" => "Na-maloom jagah: {size} ({percent}) — system files, doosre users, ya is mode mein nazar na aane wala data.",
+        "scan.skipped" => "{count} cheezein chhor di gayin (ijazat nahi mili ya parhi nahi ja sakin). Kul jama adhoora ho sakta hai.",
+        "scan.hardlinks" => "{count} hardlinks ek hi martaba gine gaye ({size} do martaba nahi gina gaya).",
+        "scan.reparse" => "{count} links/junctions ke peeche nahi gaye (unhein wahin gina gaya).",
+        "scan.cloud_placeholders" => "{count} cloud placeholder files naapi gayin, download nahi ki gayin.",
+        "scan.free_space_low" => "Sirf {free} khali hai. Aam tor par sab se bari mehfooz bachat Downloads, Videos aur purane installers mein hoti hai.",
+        "col.size" => "SIZE",
+        "col.percent" => "%",
+        "col.items" => "CHEEZEIN",
+        "col.path" => "PATH",
+        "col.verdict" => "FAISLA",
+        "col.reason" => "WAJAH",
+        "col.allocated" => "DISK PAR",
+        "col.logical" => "ZAHIRI",
+        "largest.title" => "{path} mein sab se bari files",
+        "largest.none" => "Koi file nahi mili. --min-size kam karke ya filters hata kar dobara koshish karein.",
+        "largest.safe_total" => "Delete karna mehfooz (faisla aap ka): {count} files mein {size}.",
+        "largest.review_total" => "Pehle jaanch lein: {count} files mein {size}.",
+        "largest.protected_total" => "Delete na karein: {count} files mein {size}.",
+        "verdict.safe" => "Mehfooz",
+        "verdict.review" => "Jaanch lein",
+        "verdict.do_not_delete" => "Delete na karein",
+        "verdict.unknown" => "Na-maloom",
+        "verdict.safe_short" => "MEHFOOZ",
+        "verdict.review_short" => "JAANCH",
+        "verdict.do_not_delete_short" => "RAKHEIN",
+        "error.path_not_found" => "Path nahi mila: {path}\nHijjay (spelling) jaanch lein, ya C:\\ jaisi drive aazmayein",
+        "error.not_a_directory" => "Ye folder nahi hai: {path}\nIs ke folder par 'faisladisk largest' chalaye, ya drive/folder ka path dein.",
+        "error.access_denied" => "Ijazat nahi mili: {path}\nKuch folders ke liye admin ikhtiyar chahiye. Wo chhor diye gaye; kul jama adhoora ho sakta hai.",
+        "error.fast_needs_admin" => "Tez scan ke liye NTFS MFT parhne ko admin ikhtiyar chahiye.\nAam scan (folder walk) par wapas ja rahe hain — sust hai, jawab wohi milenge.\nMashwara: Terminal par right-click karke 'Run as administrator' chunein to Tez scan chalega.",
+        "error.fast_not_ntfs" => "Tez scan sirf NTFS drives par chalta hai. {path} {filesystem} hai, is liye Aam scan istemal hoga.",
+        "error.bad_args" => "Na-maloom option: {option}\nDurust options dekhne ke liye 'faisladisk {command} --help' chalaye.",
+        "error.missing_value" => "Option {option} ko qeemat chahiye.",
+        "error.unknown_command" => "Na-maloom command: {command}\nCommands ki list ke liye 'faisladisk --help' chalaye.",
+        "error.cancelled" => "Scan mansookh kar diya gaya. Upar ke adhoore nataij {items} cheezon par mabni hain.",
+        "error.drive_not_ready" => "Drive tayyar nahi: {path}. Shayad disconnected hai ya band hai (BitLocker).",
+        "error.internal" => "FaislaDisk ke andar kuch garbar ho gayi ({detail}). Koi file tabdeel nahi hui. Baraye meharbani 'faisladisk doctor' ke output ke saath is ki report karein.",
+        "progress.scanning" => "Scan ho raha hai… {items} cheezein · {size} · {rate}/second",
+        "misc.total" => "Kul",
+        _ => "",
+    }
+}
+
+// t(lang, key): requested language -> English -> key itself.
+// Unknown lang resolves to English; never errors, never empty
+// for an embedded key.
+pub fn t(lang: str, key: str) -> str {
+    if normalize_lang(lang) == "ur-roman" {
+        let s = ur_str(key)
+        if s != "" { return s }
+    }
+    let s = en_str(key)
+    if s != "" { return s }
+    key.clone()
+}
+
+pub fn embedded_keys() -> Vec<str> {
+    [
+        "app.name",
+        "app.tagline",
+        "app.readonly_note",
+        "scan.starting",
+        "scan.folder_line",
+        "scan.done",
+        "scan.mode.fast",
+        "scan.mode.standard",
+        "scan.engine.mft",
+        "scan.engine.walk",
+        "scan.admin_suffix",
+        "scan.top_folders",
+        "scan.top_files_hint",
+        "scan.unaccounted",
+        "scan.skipped",
+        "scan.hardlinks",
+        "scan.reparse",
+        "scan.cloud_placeholders",
+        "scan.free_space_low",
+        "col.size",
+        "col.percent",
+        "col.items",
+        "col.path",
+        "col.verdict",
+        "col.reason",
+        "col.allocated",
+        "col.logical",
+        "largest.title",
+        "largest.none",
+        "largest.safe_total",
+        "largest.review_total",
+        "largest.protected_total",
+        "verdict.safe",
+        "verdict.review",
+        "verdict.do_not_delete",
+        "verdict.unknown",
+        "verdict.safe_short",
+        "verdict.review_short",
+        "verdict.do_not_delete_short",
+        "error.path_not_found",
+        "error.not_a_directory",
+        "error.access_denied",
+        "error.fast_needs_admin",
+        "error.fast_not_ntfs",
+        "error.bad_args",
+        "error.missing_value",
+        "error.unknown_command",
+        "error.cancelled",
+        "error.drive_not_ready",
+        "error.internal",
+        "progress.scanning",
+        "misc.total",
+    ]
+}
+
+pub fn has_key(key: str) -> bool {
+    en_str(key) != ""
+}
+
+test "embedded keys resolve in both languages" {
+    for k in embedded_keys() {
+        assert t("en", k) != ""
+        assert t("en", k) != k
+        assert t("ur-roman", k) != ""
+        assert t("ur-roman", k) != k
+        assert has_key(k)
+    }
+}
+
+test "roman urdu spot checks" {
+    assert t("ur-roman", "verdict.safe") == "Mehfooz"
+    assert t("ur-roman", "verdict.do_not_delete") == "Delete na karein"
+    assert t("ur", "scan.top_folders") == "Sab se bare folders"
+    assert t("urdu", "app.tagline") == "Har file ka faisla."
+}
+
+test "english and unknown lang fallback" {
+    assert t("en", "verdict.safe") == "Safe"
+    assert t("fr", "verdict.safe") == "Safe"
+    assert t("", "scan.mode.fast") == "Fast scan"
+    assert normalize_lang("ur_roman") == "ur-roman"
+    assert normalize_lang("de") == "en"
+}
+
+test "unknown key returns key" {
+    assert t("en", "no.such.key") == "no.such.key"
+    assert t("ur-roman", "no.such.key") == "no.such.key"
+    assert !has_key("no.such.key")
+}

@@ -1,0 +1,404 @@
+namespace faisladisk
+
+// FaislaDisk Sprint 2 module: JSON/CSV export writers for app (Lane 3).
+// API contract: app/EXPORT_API.md. Adapted from spikes/export/main.blood. (schema faisladisk.export/1,
+// see src/cli/CLI_SPEC.md section 5). Hand-rolled escaping on purpose: the spike
+// must prove byte-level correctness for Windows paths and hostile filenames,
+// not delegate it to std.json. Unicode (incl. Urdu) passes through as UTF-8.
+
+pub struct ExportRow {
+    path: str,
+    kind: str,
+    allocated_bytes: u64,
+    logical_bytes: u64,
+    percent_tenths: u64,
+    items: u64,
+    modified_at: str,
+    verdict: str,
+    verdict_reason_key: str,
+    verdict_reason: str,
+}
+
+pub struct ExportSummary {
+    root: str,
+    mode: str,
+    engine: str,
+    elevated: bool,
+    filesystem: str,
+    started_at: str,
+    generated_at: str,
+    duration_ms: u64,
+    items_scanned: u64,
+    items_skipped: u64,
+    complete: bool,
+    drive_total_bytes: u64,
+    drive_used_bytes: u64,
+    drive_free_bytes: u64,
+    unaccounted_bytes: u64,
+    excluded_bytes: u64,
+    hardlink_duplicates: u64,
+    reparse_leaves: u64,
+    cloud_placeholders: u64,
+    view: str,
+}
+
+// ---------- JSON escaping ----------
+
+fn hex_digit(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    digits[n..n + 1].clone()
+}
+
+// Escape a string for inclusion inside JSON double quotes (quotes not added).
+// Escapes: " \ and control chars U+0000..U+001F (\b \f \n \r \t, else \u00XX).
+// All other bytes pass through unchanged, so UTF-8 Urdu/emoji stay readable
+// and byte-identical. DEL (0x7F) is legal unescaped in JSON and passes through.
+pub fn json_escape(s: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            out.push_str(hex_digit((b / 16).to_u64()))
+            out.push_str(hex_digit((b % 16).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str()?
+}
+
+fn json_str(s: str) -> str fails { std.Malformed } {
+    "\"${json_escape(s)?}\""
+}
+
+fn bool_json(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+// Percent stored as tenths (181 -> "18.1") so JSON numbers never depend on
+// float formatting. Always exactly one decimal, per CLI_SPEC 5.1.
+pub fn percent_text(tenths: u64) -> str {
+    "${tenths / 10}.${tenths % 10}"
+}
+
+fn verdict_totals(rows: Vec<ExportRow>, verdict: str) -> (u64, u64) {
+    let files: u64 = 0
+    let bytes: u64 = 0
+    for r in rows {
+        if r.verdict == verdict {
+            files = files + 1
+            bytes = bytes + r.allocated_bytes
+        }
+    }
+    (files, bytes)
+}
+
+pub fn json_document(sum: ExportSummary, rows: Vec<ExportRow>) -> str fails { std.Malformed } {
+    let out = ""
+    out.push("{\n")
+    out.push("  \"schema\": \"faisladisk.export/1\",\n")
+    out.push("  \"tool\": { \"name\": \"FaislaDisk\", \"version\": \"0.1.0\" },\n")
+    out.push("  \"generated_at\": ${json_str(sum.generated_at)?},\n")
+    out.push("  \"scan\": {\n")
+    out.push("    \"root\": ${json_str(sum.root)?},\n")
+    out.push("    \"mode\": ${json_str(sum.mode)?},\n")
+    out.push("    \"engine\": ${json_str(sum.engine)?},\n")
+    out.push("    \"elevated\": ${bool_json(sum.elevated)},\n")
+    out.push("    \"filesystem\": ${json_str(sum.filesystem)?},\n")
+    out.push("    \"started_at\": ${json_str(sum.started_at)?},\n")
+    out.push("    \"duration_ms\": ${sum.duration_ms},\n")
+    out.push("    \"items_scanned\": ${sum.items_scanned},\n")
+    out.push("    \"items_skipped\": ${sum.items_skipped},\n")
+    out.push("    \"complete\": ${bool_json(sum.complete)},\n")
+    out.push("    \"drive\": { \"total_bytes\": ${sum.drive_total_bytes}, \"used_bytes\": ${sum.drive_used_bytes}, \"free_bytes\": ${sum.drive_free_bytes} },\n")
+    out.push("    \"unaccounted_bytes\": ${sum.unaccounted_bytes},\n")
+    out.push("    \"excluded_bytes\": ${sum.excluded_bytes},\n")
+    out.push("    \"hardlink_duplicates\": ${sum.hardlink_duplicates},\n")
+    out.push("    \"reparse_leaves\": ${sum.reparse_leaves},\n")
+    out.push("    \"cloud_placeholders\": ${sum.cloud_placeholders}\n")
+    out.push("  },\n")
+    out.push("  \"view\": ${json_str(sum.view)?},\n")
+    out.push("  \"rows\": [")
+    let first = true
+    for r in rows {
+        if first {
+            out.push("\n")
+            first = false
+        } else {
+            out.push(",\n")
+        }
+        out.push("    {\n")
+        out.push("      \"path\": ${json_str(r.path)?},\n")
+        out.push("      \"kind\": ${json_str(r.kind)?},\n")
+        out.push("      \"allocated_bytes\": ${r.allocated_bytes},\n")
+        out.push("      \"logical_bytes\": ${r.logical_bytes},\n")
+        out.push("      \"percent_of_used\": ${percent_text(r.percent_tenths)},\n")
+        out.push("      \"items\": ${r.items},\n")
+        out.push("      \"modified_at\": ${json_str(r.modified_at)?},\n")
+        out.push("      \"verdict\": ${json_str(r.verdict)?},\n")
+        out.push("      \"verdict_reason_key\": ${json_str(r.verdict_reason_key)?},\n")
+        out.push("      \"verdict_reason\": ${json_str(r.verdict_reason)?}\n")
+        out.push("    }")
+    }
+    if rows.is_empty() {
+        out.push("],\n")
+    } else {
+        out.push("\n  ],\n")
+    }
+    let safe = verdict_totals(rows, "safe")
+    let review = verdict_totals(rows, "review")
+    let dnd = verdict_totals(rows, "do_not_delete")
+    out.push("  \"totals_by_verdict\": {\n")
+    out.push("    \"safe\": { \"files\": ${safe.0}, \"allocated_bytes\": ${safe.1} },\n")
+    out.push("    \"review\": { \"files\": ${review.0}, \"allocated_bytes\": ${review.1} },\n")
+    out.push("    \"do_not_delete\": { \"files\": ${dnd.0}, \"allocated_bytes\": ${dnd.1} }\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out
+}
+
+// ---------- CSV writing ----------
+
+// Formula-injection guard (OWASP): spreadsheet apps execute cells whose first
+// meaningful character is = + - or @. Filenames are attacker-controlled, so a
+// text cell starting (after optional spaces/tabs) with one of those gets a
+// leading apostrophe, which Excel/Sheets render as text. Trade-off, accepted
+// and documented: such a path round-trips with a visible leading ' in CSV;
+// JSON export is the lossless format.
+pub fn csv_guard(s: str) -> str {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32 || b == 9 {
+            continue
+        }
+        if b == 61 || b == 43 || b == 45 || b == 64 {
+            return "'$s"
+        }
+        return s.clone()
+    }
+    s.clone()
+}
+
+// RFC 4180 cell: quote when the value contains comma, quote, CR or LF;
+// double any embedded quotes. Guard runs first, quoting second.
+pub fn csv_cell(s: str) -> str fails { std.Malformed } {
+    let guarded = csv_guard(s)
+    let needs_quote = guarded.contains(",") || guarded.contains("\"")
+        || guarded.contains("\r") || guarded.contains("\n")
+    if needs_quote == false {
+        return guarded
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    for i in 0..guarded.len() {
+        let b = guarded.byte(i)
+        if b == 34 {
+            out.push_str("\"\"")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+    out.to_str()?
+}
+
+// CSV document: UTF-8 BOM + CRLF + fixed non-localised columns (CLI_SPEC 5.2).
+// BOM decision: yes, always. Excel on Windows mis-decodes BOM-less UTF-8
+// (Urdu filenames become mojibake); the BOM costs 3 bytes and every modern
+// parser strips it. CRLF per RFC 4180 / Excel convention.
+pub fn csv_document(rows: Vec<ExportRow>) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(239)
+    out.push_byte(187)
+    out.push_byte(191)
+    out.push_str("path,kind,allocated_bytes,logical_bytes,percent_of_used,items,modified_at,verdict,verdict_reason_key\r\n")
+    for r in rows {
+        out.push_str(csv_cell(r.path)?)
+        out.push_str(",${csv_cell(r.kind)?}")
+        out.push_str(",${r.allocated_bytes}")
+        out.push_str(",${r.logical_bytes}")
+        out.push_str(",${percent_text(r.percent_tenths)}")
+        out.push_str(",${r.items}")
+        out.push_str(",${csv_cell(r.modified_at)?}")
+        out.push_str(",${csv_cell(r.verdict)?}")
+        out.push_str(",${csv_cell(r.verdict_reason_key)?}")
+        out.push_str("\r\n")
+    }
+    out.to_str()?
+}
+
+// ---------- Demo fixtures: deliberately nasty filenames (tests + smoke) ----------
+
+pub fn export_demo_summary() -> ExportSummary {
+    ExportSummary {
+        root: "C:\\",
+        mode: "standard",
+        engine: "walk",
+        elevated: false,
+        filesystem: "NTFS",
+        started_at: "2026-12-28T22:29:56+05:00",
+        generated_at: "2026-12-28T22:30:00+05:00",
+        duration_ms: 3420,
+        items_scanned: 412806,
+        items_skipped: 214,
+        complete: false,
+        drive_total_bytes: 256060514304,
+        drive_used_bytes: 248302632960,
+        drive_free_bytes: 7757881344,
+        unaccounted_bytes: 13529146982,
+        excluded_bytes: 0,
+        hardlink_duplicates: 1180,
+        reparse_leaves: 342,
+        cloud_placeholders: 57,
+        view: "largest",
+    }
+}
+
+pub fn export_demo_rows() -> Vec<ExportRow> {
+    let rows = []
+    rows.push(move ExportRow {
+        path: "C:\\Windows",
+        kind: "folder",
+        allocated_bytes: 44979724288,
+        logical_bytes: 46170898432,
+        percent_tenths: 181,
+        items: 88540,
+        modified_at: "2026-12-20T09:14:00+05:00",
+        verdict: "do_not_delete",
+        verdict_reason_key: "reason.windows_system",
+        verdict_reason: "Windows system folder. Delete na karein.",
+    })
+    rows.push(move ExportRow {
+        path: "C:\\Users\\Zefi\\Downloads\\=cmd|' /C calc'!A0.iso",
+        kind: "file",
+        allocated_bytes: 4294967296,
+        logical_bytes: 4294967296,
+        percent_tenths: 17,
+        items: 1,
+        modified_at: "2026-11-02T10:00:00+05:00",
+        verdict: "review",
+        verdict_reason_key: "reason.download_installer",
+        verdict_reason: "Old installer. Jaanch lein, phir faisla karein.",
+    })
+    rows.push(move ExportRow {
+        path: "C:\\Users\\Zefi\\Documents\\اردو نوٹس, \"final\".txt",
+        kind: "file",
+        allocated_bytes: 8192,
+        logical_bytes: 5000,
+        percent_tenths: 0,
+        items: 1,
+        modified_at: "2026-12-27T18:45:00+05:00",
+        verdict: "review",
+        verdict_reason_key: "reason.user_document",
+        verdict_reason: "Aap ki apni file hai — mehfooz rakhein ya backup lein.",
+    })
+    rows.push(move ExportRow {
+        path: "C:\\Temp\\line\nbreak\ttab\u{1}ctrl.tmp",
+        kind: "file",
+        allocated_bytes: 1048576,
+        logical_bytes: 1048576,
+        percent_tenths: 0,
+        items: 1,
+        modified_at: "2026-12-01T08:00:00+05:00",
+        verdict: "safe",
+        verdict_reason_key: "reason.temp_old",
+        verdict_reason: "Purani temp file. Mehfooz tareeqay se delete ho sakti hai.",
+    })
+    rows.push(move ExportRow {
+        path: "@SUM(1+1)\\+plus\\-minus",
+        kind: "file",
+        allocated_bytes: 4096,
+        logical_bytes: 100,
+        percent_tenths: 0,
+        items: 1,
+        modified_at: "2026-12-15T12:00:00+05:00",
+        verdict: "unknown",
+        verdict_reason_key: "reason.unknown",
+        verdict_reason: "Na-maloom. Pehle jaanch lein.",
+    })
+    rows
+}
+
+
+// ---------- Tests ----------
+
+test "json escape windows path" {
+    assert json_escape("C:\\Windows\\System32")? == "C:\\\\Windows\\\\System32"
+}
+
+test "json escape quote and controls" {
+    assert json_escape("a\"b\nc\td\re")? == "a\\\"b\\nc\\td\\re"
+    assert json_escape("\u{1}\u{1f}")? == "\\u0001\\u001f"
+}
+
+test "json escape urdu passthrough" {
+    assert json_escape("اردو نوٹس")? == "اردو نوٹس"
+    assert json_escape("emoji 😀")? == "emoji 😀"
+}
+
+test "percent text one decimal" {
+    assert percent_text(181) == "18.1"
+    assert percent_text(50) == "5.0"
+    assert percent_text(0) == "0.0"
+    assert percent_text(1000) == "100.0"
+    assert percent_text(5) == "0.5"
+}
+
+test "csv plain cell unquoted" {
+    assert csv_cell("C:\\Windows")? == "C:\\Windows"
+}
+
+test "csv comma quote newline quoting" {
+    assert csv_cell("a,b")? == "\"a,b\""
+    assert csv_cell("say \"hi\"")? == "\"say \"\"hi\"\"\""
+    assert csv_cell("line\nbreak")? == "\"line\nbreak\""
+    assert csv_cell("a\rb")? == "\"a\rb\""
+}
+
+test "csv formula injection guard" {
+    assert csv_cell("=cmd|' /C calc'!A0")? == "'=cmd|' /C calc'!A0"
+    assert csv_cell("+2+2")? == "'+2+2"
+    assert csv_cell("-2+2")? == "'-2+2"
+    assert csv_cell("@SUM(A1:A9)")? == "'@SUM(A1:A9)"
+    assert csv_cell("  =cmd")? == "'  =cmd"
+    assert csv_cell("\t=cmd")? == "'\t=cmd"
+    assert csv_cell("C:\\=not-formula")? == "C:\\=not-formula"
+}
+
+test "csv urdu with comma quoted, bytes intact" {
+    assert csv_cell("اردو, نوٹس")? == "\"اردو, نوٹس\""
+}
+
+test "json document schema and totals" {
+    let doc = json_document(export_demo_summary(), export_demo_rows())?
+    assert doc.contains("\"schema\": \"faisladisk.export/1\"")
+    assert doc.contains("\"root\": \"C:\\\\\"")
+    assert doc.contains("\"percent_of_used\": 18.1")
+    assert doc.contains("\"safe\": { \"files\": 1, \"allocated_bytes\": 1048576 }")
+    assert doc.contains("اردو نوٹس, \\\"final\\\".txt")
+}
+
+test "csv document bom crlf header guard" {
+    let doc = csv_document(export_demo_rows())?
+    assert doc.byte(0) == 239
+    assert doc.byte(1) == 187
+    assert doc.byte(2) == 191
+    assert doc.contains("path,kind,allocated_bytes,logical_bytes,percent_of_used,items,modified_at,verdict,verdict_reason_key\r\n")
+    assert doc.contains("'@SUM(1+1)")
+    assert doc.contains("\"C:\\Users\\Zefi\\Documents\\اردو نوٹس, \"\"final\"\".txt\"")
+}

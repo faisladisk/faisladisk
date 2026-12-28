@@ -1,0 +1,53 @@
+# FaislaDisk .gitignore (Sprint 0)
+# Rule: no binaries, no scan data, no secrets in git. Releases ship via
+# GitHub Releases ZIP + SHA-256, built by CI — never commit an exe.
+
+# Build output / packaging
+dist/
+stage/
+*.exe
+*.dll
+*.zip
+*.sha256
+release-notes.md
+blood-root/
+SHA256SUMS.txt
+install.ps1
+
+# Blood toolchain / caches (pin lives in toolchain/PINNED.md, not binaries)
+.blood/
+blood-cache/
+*.blood-store
+
+# Scan data is private (filenames!) — never commit exports/caches
+*.faisladisk.json
+scan-*.json
+scan-*.csv
+.cache/
+cache/
+
+# Python (reference impl / tests / bench harness)
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.key
+
+# Blood build artifacts
+app/faisladisk
+spikes/*/walk-bin
+spikes/*/*-bin

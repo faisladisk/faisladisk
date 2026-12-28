@@ -1,0 +1,212 @@
+// FaislaDisk — Win32 FFI draft (Sprint 1 Lane 5 spike)
+//
+// STATUS: UNCOMPILED-ON-WINDOWS. Typechecked on Linux only (see FFI_SPIKE.md
+// for exactly how far `blood check` got). Every declaration below must be
+// re-verified on the GitHub Actions windows-2022 runner before Sprint 3
+// relies on it. Do not ship this file as-is.
+//
+// Grounding (Blood 0.0.25):
+// - `blood guide ffi`: `extern service Name { fn op(p: T) -> R = "c_symbol"; }`
+//   `x: [T]`/`mut x: [T]` passes (ptr, size_t); `@ptr x: [T]` is a flat `T *`.
+//   Flat @repr(C) struct: `s: S` = const S*, `mut s: S` = S*, `move s: S` = by value.
+//   Handles: `@repr(transparent) struct H { priv raw: u64 }`, NULL traps, use Option<H>.
+//   std.ffi.Ptr/MutPtr from_raw/read/write need std.Unsafe (local ffi packages only).
+// - `blood guide concurrency`: workers reach only `shareable` services;
+//   most C calls do not lend the PoolTasks slot (they block the worker thread).
+// - std.sig:5780 WinByHandleFileInfo / 5782 WinFileStandardInfo mirror the
+//   layouts below (std's own Windows layer uses the same field shapes).
+// - std.sig:6914-6915 std.utf16.utf8_to_utf16(_into) — UTF-16 conversion is std.
+
+namespace ffi
+
+// ---------------------------------------------------------------------------
+// Constants (Win32 SDK values; re-verify against SDK headers in CI)
+// ---------------------------------------------------------------------------
+
+pub const GENERIC_READ: u32 = 0x8000_0000u32
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const FILE_SHARE_DELETE: u32 = 0x0000_0004u32
+pub const OPEN_EXISTING: u32 = 3u32
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080u32
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000u32
+pub const INVALID_HANDLE_RAW: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+pub const FILE_BEGIN: u32 = 0u32
+// CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, function=25, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)
+pub const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064u32
+// FILE_INFO_BY_HANDLE_CLASS values (verify in CI against winbase.h)
+pub const FILE_STANDARD_INFO_CLASS: i32 = 1i32
+pub const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9i32
+pub const FILE_ID_INFO_CLASS: i32 = 18i32
+
+// ---------------------------------------------------------------------------
+// Handle type
+// Guide pattern: @repr(transparent) struct H { priv raw: u64 }.
+// NOTE: CreateFileW failure is INVALID_HANDLE_VALUE (-1), NOT NULL, so the
+// guide's Option<H> NULL handling does not cover it — callers must compare
+// raw against INVALID_HANDLE_RAW, then call GetLastError immediately.
+// ---------------------------------------------------------------------------
+
+@repr(transparent)
+pub struct WinHandle {
+    priv raw: u64
+}
+
+pub fn handle_is_invalid(h: WinHandle) -> bool {
+    h.raw == INVALID_HANDLE_RAW
+}
+
+// ---------------------------------------------------------------------------
+// @repr(C) structs (natural alignment only — Blood has no packed structs,
+// which is fine here: all three layouts are naturally aligned. MFT records
+// are still parsed by byte offset, never via @repr(C), per spec section 5.7.)
+// ---------------------------------------------------------------------------
+
+// BY_HANDLE_FILE_INFORMATION — 52 bytes, 13 x u32. Mirrors std.sig:5780.
+@repr(C) @derive(Copy)
+pub struct ByHandleFileInfo {
+    attrs: u32
+    creation_lo: u32
+    creation_hi: u32
+    access_lo: u32
+    access_hi: u32
+    write_lo: u32
+    write_hi: u32
+    volume_serial: u32
+    size_hi: u32
+    size_lo: u32
+    nlink: u32
+    index_hi: u32
+    index_lo: u32
+}
+
+// FILE_STANDARD_INFO — allocated size lives here. Mirrors std.sig:5782.
+@repr(C) @derive(Copy)
+pub struct FileStandardInfo {
+    alloc_size: i64
+    eof_size: i64
+    num_links: u32
+    delete_pending: u8
+    dir: u8
+    _pad: u16
+}
+
+// FILE_ATTRIBUTE_TAG_INFO — reparse tag (junction vs symlink vs placeholder).
+@repr(C) @derive(Copy)
+pub struct FileAttrTagInfo {
+    attrs: u32
+    reparse_tag: u32
+}
+
+// NTFS_VOLUME_DATA_BUFFER — 96 bytes. MftStartLcn * BytesPerCluster is where
+// the $MFT stream begins; MftValidDataLength bounds the stream read.
+@repr(C) @derive(Copy)
+pub struct NtfsVolumeData {
+    volume_serial: i64
+    number_sectors: i64
+    total_clusters: i64
+    free_clusters: i64
+    total_reserved: i64
+    bytes_per_sector: u32
+    bytes_per_cluster: u32
+    bytes_per_file_record_segment: u32
+    clusters_per_file_record_segment: u32
+    mft_valid_data_length: i64
+    mft_start_lcn: i64
+    mft2_start_lcn: i64
+    mft_zone_start: i64
+    mft_zone_end: i64
+}
+
+// ---------------------------------------------------------------------------
+// kernel32 imports.
+// `shareable` because PoolTasks workers will call these in parallel during
+// the walk scan (guide concurrency: workers reach only shareable services).
+// Caveat from the same guide: C calls do not lend the worker slot, so a
+// blocking ReadFile occupies its thread — size the pool accordingly.
+// ---------------------------------------------------------------------------
+
+shareable extern service Kernel32 {
+    // LPCWSTR path is a flat u16* -> @ptr slice. Passing a plain [u16] slice
+    // would append a size_t argument and shift every following parameter.
+    fn create_file_w(
+        @ptr path: [u16],
+        access: u32,
+        share: u32,
+        security_attrs: Option<std.ffi.Ptr<u8>>,
+        disposition: u32,
+        flags: u32,
+        template_file: Option<WinHandle>,
+    ) -> WinHandle = "CreateFileW"
+
+    fn close_handle(h: WinHandle) -> i32 = "CloseHandle"
+
+    // Must be called immediately after a failed call, same thread, before
+    // any other Win32 call. No `fails { Errno }` mapping: Win32 errors are
+    // not errno; we surface the raw code and map it ourselves.
+    fn get_last_error() -> u32 = "GetLastError"
+
+    // Sprint 0/1 smoke test: zero-arg, zero-risk proof the link works.
+    fn get_tick_count64() -> u64 = "GetTickCount64"
+
+    // mut i64 scalar = LARGE_INTEGER* out-param.
+    fn get_file_size_ex(h: WinHandle, mut size: i64) -> i32 = "GetFileSizeEx"
+
+    // mut struct = S* out-param (guide ffi).
+    fn get_file_information_by_handle(h: WinHandle, mut info: ByHandleFileInfo) -> i32 = "GetFileInformationByHandle"
+
+    // One symbol, several info classes: declare per-struct variants bound to
+    // the same C symbol (Blood allows duplicate symbol strings — VERIFY in CI).
+    fn get_file_standard_info(h: WinHandle, class: i32, mut info: FileStandardInfo, size: u32) -> i32 = "GetFileInformationByHandleEx"
+    fn get_file_attr_tag_info(h: WinHandle, class: i32, mut info: FileAttrTagInfo, size: u32) -> i32 = "GetFileInformationByHandleEx"
+
+    // FSCTL_GET_NTFS_VOLUME_DATA: no input buffer, fixed-size output struct.
+    // bytes_returned must be checked == 96 before trusting the struct.
+    fn device_io_control_ntfs_volume(
+        h: WinHandle,
+        code: u32,
+        in_buf: Option<std.ffi.Ptr<u8>>,
+        in_size: u32,
+        mut out: NtfsVolumeData,
+        out_size: u32,
+        mut bytes_returned: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "DeviceIoControl"
+
+    fn set_file_pointer_ex(h: WinHandle, distance: i64, mut new_pos: i64, method: u32) -> i32 = "SetFilePointerEx"
+
+    // @ptr mut buf = flat u8*; explicit u32 length because Win32 takes DWORD,
+    // not the size_t a plain slice parameter would inject.
+    fn read_file(
+        h: WinHandle,
+        @ptr mut buf: [u8],
+        bytes_to_read: u32,
+        mut bytes_read: u32,
+        overlapped: Option<std.ffi.Ptr<u8>>,
+    ) -> i32 = "ReadFile"
+}
+
+// ---------------------------------------------------------------------------
+// UTF-16 path helper.
+// std.utf16.utf8_to_utf16 (std.sig:6915) does the conversion; we append the
+// NUL terminator Win32 requires. Buffer-lifetime rule from guide ffi:
+// "Buffers free after last use, even if C holds the address" — the Vec<u16>
+// must stay live across the CreateFileW call; it does, as a local.
+// Long paths: caller prepends \\?\ (volume GUID form for the helper per
+// ADR-005: \\?\Volume{GUID}\) before conversion.
+// ---------------------------------------------------------------------------
+
+pub fn utf16_nul(path: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(path)
+    units.push(0u16)
+    units
+}
+
+// Smoke entry so `blood check` has a reachable main. UNCOMPILED-ON-WINDOWS:
+// on Linux this typechecks (if at all) but cannot link kernel32.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Kernel32 } {
+        let ticks = Kernel32.get_tick_count64()
+        std.sys.Stdio.write_out("tick=${ticks}\n")?
+    }
+}

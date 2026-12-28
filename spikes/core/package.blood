@@ -1,0 +1,5 @@
+Package {
+    name: "faisla-core-spike"
+    version: "0.1.0"
+    entry: "core.main"
+}

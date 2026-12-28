@@ -1,0 +1,5 @@
+Package {
+    name: "faisla_export"
+    version: "0.1.0"
+    entry: "faisla_export.main"
+}

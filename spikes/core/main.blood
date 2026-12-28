@@ -1,0 +1,429 @@
+// FaislaDisk core verdict engine — Blood port (Sprint 1 spike).
+// Reference: src/core/verdict.py (50 rules, first match wins, order is semantic).
+// Per ADR-006 core emits rule_id as the i18n reason key; prose lives in locales/.
+namespace core
+
+@derive(Copy, Eq, Show) pub enum Verdict { Safe, Review, DoNotDelete }
+@derive(Copy, Eq, Show) pub enum Confidence { High, Medium, Low }
+
+pub struct Item {
+    path: str,
+    age_days: i64 = -1,
+    is_reparse: bool = false,
+    is_cloud: bool = false,
+}
+
+pub struct Result {
+    verdict: Verdict,
+    confidence: Confidence,
+    rule: str,
+}
+
+fn res(v: Verdict, c: Confidence, rule: str) -> Result {
+    Result { verdict: v, confidence: c, rule: rule.clone() }
+}
+
+// ---- canonicalisation -------------------------------------------------------
+
+fn lower(s: str) -> str {
+    // ASCII case-fold; non-ASCII (e.g. Urdu filenames) passes through untouched.
+    let t = s.replace("A", "a").replace("B", "b").replace("C", "c").replace("D", "d")
+    t = t.replace("E", "e").replace("F", "f").replace("G", "g").replace("H", "h")
+    t = t.replace("I", "i").replace("J", "j").replace("K", "k").replace("L", "l")
+    t = t.replace("M", "m").replace("N", "n").replace("O", "o").replace("P", "p")
+    t = t.replace("Q", "q").replace("R", "r").replace("S", "s").replace("T", "t")
+    t = t.replace("U", "u").replace("V", "v").replace("W", "w").replace("X", "x")
+    t.replace("Y", "y").replace("Z", "z")
+}
+
+fn rstrip_dots(s: str) -> str {
+    let t = s.trim()
+    loop (cur: str = t) {
+        if cur.len() > 0 && (cur.ends_with(".") || cur.ends_with(" ")) {
+            continue(cur[0..cur.len() - 1].clone())
+        } else {
+            break cur
+        }
+    }
+}
+
+fn is_drive(seg: str) -> bool {
+    seg.len() == 2 && seg.ends_with(":")
+}
+
+/// Canonical segments: lower-case, \\?\/\\. prefix stripped, / -> \, lexical
+/// ./.. resolved (never above drive), trailing dots/spaces stripped per segment.
+pub fn segments(path: str) -> Vec<str> {
+    let p = path.trim().replace("/", "\\")
+    let body = if p.starts_with("\\\\?\\") || p.starts_with("\\\\.\\") {
+        p[4..p.len()].clone()
+    } else {
+        p
+    }
+    let out: Vec<str> = Vec.new()
+    for raw in body.split("\\") {
+        let seg = rstrip_dots(lower(raw))
+        if lower(raw).trim() == ".." {
+            if out.len() > 0 && !is_drive(out[out.len() - 1]) {
+                let _ = out.pop() ?? ""
+            }
+        } else if seg == "" || seg == "." {
+            // skip empty / current-dir
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+pub fn canonicalise(path: str) -> str {
+    std.text.join(segments(path), "\\")
+}
+
+// ---- segment predicates -----------------------------------------------------
+
+fn has1(segs: Vec<str>, a: str) -> bool {
+    for s in segs {
+        if s == a { return true }
+    }
+    false
+}
+
+fn has2(segs: Vec<str>, a: str, b: str) -> bool {
+    if segs.len() < 2 { return false }
+    for i in 0..segs.len() - 1 {
+        if segs[i] == a && segs[i + 1] == b { return true }
+    }
+    false
+}
+
+fn has3(segs: Vec<str>, a: str, b: str, c: str) -> bool {
+    if segs.len() < 3 { return false }
+    for i in 0..segs.len() - 2 {
+        if segs[i] == a && segs[i + 1] == b && segs[i + 2] == c { return true }
+    }
+    false
+}
+
+fn root_start(segs: Vec<str>) -> u64 {
+    if segs.len() > 0 && is_drive(segs[0]) { 1 } else { 0 }
+}
+
+/// Anchored at drive root: C:\Windows\... but NOT AppData\...\Microsoft\Windows.
+fn at_root1(segs: Vec<str>, a: str) -> bool {
+    let i = root_start(segs)
+    segs.len() > i && segs[i] == a
+}
+
+fn at_root2(segs: Vec<str>, a: str, b: str) -> bool {
+    let i = root_start(segs)
+    segs.len() > i + 1 && segs[i] == a && segs[i + 1] == b
+}
+
+fn name_of(segs: Vec<str>) -> str {
+    if segs.len() == 0 { "" } else { segs[segs.len() - 1].clone() }
+}
+
+fn ext_of(segs: Vec<str>) -> str {
+    let parts = name_of(segs).split(".")
+    if parts.len() < 2 || (parts.len() == 2 && parts[0] == "") {
+        ""
+    } else {
+        parts[parts.len() - 1].clone()
+    }
+}
+
+fn ext_in(segs: Vec<str>, a: str, b: str, c: str, d: str) -> bool {
+    let e = ext_of(segs)
+    e == a || e == b || e == c || e == d
+}
+
+// ---- verdict engine (rule order mirrors verdict.py) -------------------------
+
+pub fn verdict_for(item: Item) -> Result {
+    let s = segments(item.path)
+    let name = name_of(s)
+    let dnd = Verdict.DoNotDelete
+    let rev = Verdict.Review
+    let safe = Verdict.Safe
+    let hi = Confidence.High
+    let med = Confidence.Medium
+    let lo = Confidence.Low
+
+    // 0. Drive root / NTFS metadata / paging files
+    if s.len() == 1 && is_drive(s[0]) { return res(dnd, hi, "drive-root") }
+    if name == "$$mft" || name == "$$logfile" || name == "$$bitmap" || name == "$$boot"
+        || name == "$$badclus" || name == "$$secure" || name == "$$usnjrnl" || has1(s, "$$extend") {
+        return res(dnd, hi, "ntfs-metadata")
+    }
+    if name == "pagefile.sys" || name == "swapfile.sys" || name == "hiberfil.sys" {
+        return res(dnd, hi, "pagefile-hiberfil")
+    }
+    if name == "memory.dmp" || at_root2(s, "windows", "minidump") {
+        return res(safe, med, "crash-dump")
+    }
+
+    // 1. Protected system trees (anchored)
+    if at_root2(s, "windows", "winsxs") { return res(dnd, hi, "winsxs") }
+    if at_root2(s, "windows", "softwaredistribution") { return res(rev, hi, "windows-update-cache") }
+    if at_root2(s, "windows", "temp") { return res(rev, hi, "windows-temp") }
+    if at_root1(s, "windows") { return res(dnd, hi, "windows-tree") }
+    if at_root1(s, "program files") || at_root1(s, "program files (x86)") {
+        return res(dnd, hi, "program-files")
+    }
+    if at_root1(s, "programdata") { return res(dnd, hi, "programdata") }
+    if at_root1(s, "system volume information") { return res(dnd, hi, "system-volume-info") }
+    if at_root1(s, "$$recycle.bin") || at_root1(s, "recycler") { return res(dnd, hi, "recycle-bin-store") }
+    if at_root1(s, "recovery") || at_root1(s, "efi") || name == "bootmgr" || name == "bootnxt" {
+        return res(dnd, hi, "recovery-efi-boot")
+    }
+    if at_root1(s, "windows.old") { return res(rev, hi, "windows-old") }
+    if at_root1(s, "$$winreagent") || at_root1(s, "esd") || at_root1(s, "windows10upgrade") {
+        return res(rev, med, "upgrade-leftovers")
+    }
+
+    // 2. Identity / secrets / profile-critical
+    if (name == "ntuser.dat" || name == "usrclass.dat" || name == "sam" || name == "security")
+        && (has1(s, "users") || has1(s, "config")) {
+        return res(dnd, hi, "registry-hive")
+    }
+    if has1(s, ".ssh") || has1(s, ".gnupg") { return res(dnd, hi, "ssh-gnupg-keys") }
+    if has2(s, "microsoft", "credentials") || has2(s, "microsoft", "vault")
+        || has2(s, "microsoft", "protect") {
+        return res(dnd, hi, "credentials-vault")
+    }
+    if (has3(s, "appdata", "roaming", "microsoft") || has3(s, "appdata", "local", "microsoft"))
+        && !has1(s, "cache") && !name.starts_with("thumbcache") && !name.starts_with("iconcache") {
+        return res(dnd, med, "appdata-microsoft")
+    }
+    if (has3(s, "google", "chrome", "user data") || has3(s, "mozilla", "firefox", "profiles")
+        || has3(s, "microsoft", "edge", "user data") || has1(s, "bravesoftware"))
+        && !has1(s, "cache") {
+        return res(rev, hi, "browser-profile")
+    }
+    if has1(s, ".git") { return res(rev, hi, "git-repo") }
+    if item.is_cloud { return res(rev, hi, "cloud-placeholder") }
+    if item.is_reparse { return res(rev, hi, "reparse-point") }
+    if ext_in(s, "vhdx", "vhd", "vmdk", "vdi") || ext_of(s) == "qcow2" {
+        return res(rev, hi, "vm-disk")
+    }
+    if has1(s, "onedrive") { return res(rev, med, "onedrive-tree") }
+
+    // 3. Safe caches / temp / reinstallable dev artefacts
+    if has3(s, "appdata", "local", "temp") || (name == "temp" && has1(s, "users") && has1(s, "appdata")) {
+        return res(safe, hi, "user-temp")
+    }
+    if has3(s, "microsoft", "windows", "explorer")
+        && (name.starts_with("thumbcache") || name.starts_with("iconcache")) {
+        return res(safe, hi, "thumbnail-icon-cache")
+    }
+    if has1(s, "cache") && (has1(s, "chrome") || has1(s, "edge") || has1(s, "firefox") || has1(s, "brave")) {
+        return res(safe, med, "browser-cache")
+    }
+    if has2(s, "steam", "shadercache") || has2(s, "steamapps", "shadercache") {
+        return res(safe, med, "steam-shader-cache")
+    }
+    if (has1(s, "cache") || has1(s, ".cache") || has1(s, "caches") || has1(s, "code cache")
+        || has1(s, "gpucache") || has1(s, "shadercache")) && has1(s, "appdata") {
+        return res(safe, med, "generic-cache-dir")
+    }
+    if has1(s, "node_modules") { return res(safe, med, "node-modules") }
+    if has1(s, "__pycache__") || has1(s, ".pytest_cache") || name == ".venv" || name == "venv" {
+        return res(safe, med, "python-cache-venv")
+    }
+    if has1(s, ".npm") || has2(s, ".yarn", "cache") || has2(s, "pip", "cache")
+        || has2(s, ".nuget", "packages") || has2(s, ".gradle", "caches")
+        || has2(s, ".cargo", "registry") {
+        return res(safe, med, "package-caches")
+    }
+    if (name == "target" || name == "build" || name == "dist" || name == "out"
+        || name == "bin" || name == "obj") && !at_root1(s, "windows") {
+        return res(rev, med, "build-output")
+    }
+    if ext_in(s, "log", "tmp", "temp", "dmp") && item.age_days > 30 {
+        return res(safe, lo, "old-logs")
+    }
+
+    // 4. Games / SDKs (uninstall, don't hand-delete)
+    if has2(s, "steamapps", "common") { return res(rev, hi, "steam-library") }
+    if has1(s, "xboxgames") || has1(s, "windowsapps") { return res(rev, hi, "xbox-games") }
+    if has2(s, "android", "sdk") || has2(s, ".android", "avd") {
+        return res(rev, med, "android-sdk-emulator")
+    }
+    if has2(s, ".vscode", "extensions") || has2(s, ".cursor", "extensions") {
+        return res(rev, med, "vscode-extensions")
+    }
+
+    // 5. Personal content heuristics
+    let installer = ext_in(s, "msi", "exe", "msix", "appx") || ext_of(s) == "appxbundle"
+    if has1(s, "downloads") && installer && item.age_days > 90 {
+        return res(safe, med, "downloads-installer-old")
+    }
+    if has1(s, "downloads") && installer { return res(rev, med, "downloads-installer") }
+    if has1(s, "downloads") && (ext_in(s, "zip", "rar", "7z", "tar") || ext_in(s, "gz", "iso", "img", "bz2")) {
+        return res(rev, med, "downloads-archive")
+    }
+    if has1(s, "users") && (has1(s, "documents") || has1(s, "pictures") || has1(s, "desktop")
+        || has1(s, "videos") || has1(s, "music") || has1(s, "saved games")) {
+        return res(rev, hi, "personal-folders")
+    }
+    if has1(s, "downloads") { return res(rev, med, "downloads-generic") }
+    if has1(s, "appdata") { return res(rev, med, "appdata-generic") }
+    if ext_in(s, "mp4", "mkv", "avi", "mov") || ext_in(s, "mp3", "flac", "wav", "jpg")
+        || ext_in(s, "jpeg", "png", "heic", "raw") || ext_of(s) == "psd" {
+        return res(rev, med, "media-file")
+    }
+    if ext_in(s, "bak", "backup", "old", "orig") { return res(rev, med, "backup-file") }
+    if ext_in(s, "zip", "rar", "7z", "tar") || ext_in(s, "gz", "iso", "img", "bz2") {
+        return res(rev, lo, "archive-file")
+    }
+    if s.len() == 3 && is_drive(s[0]) && s[1] == "users" {
+        return res(rev, hi, "user-profile-root")
+    }
+    if has1(s, "users") { return res(rev, med, "users-tree") }
+
+    res(rev, lo, "unknown")
+}
+
+pub fn is_blocklisted(path: str) -> bool {
+    verdict_for(Item { path: path.clone() }).verdict == Verdict.DoNotDelete
+}
+
+// ---- format_size (aggregate.py: binary KiB.. / decimal KB.., 1 decimal) ----
+
+fn unit_name(binary: bool, unit: u64) -> str {
+    if binary {
+        match unit {
+            0 => "B", 1 => "KiB", 2 => "MiB", 3 => "GiB", 4 => "TiB", _ => "PiB",
+        }
+    } else {
+        match unit {
+            0 => "B", 1 => "KB", 2 => "MB", 3 => "GB", 4 => "TB", _ => "PB",
+        }
+    }
+}
+
+pub fn format_size(nbytes: u64, binary: bool) -> str {
+    let step: u64 = if binary { 1024 } else { 1000 }
+    let scaled = loop (value: u64 = nbytes, divisor: u64 = 1, unit: u64 = 0) {
+        if value >= step && unit < 5 {
+            continue(value / step, divisor * step, unit + 1)
+        } else {
+            break (divisor, unit)
+        }
+    }
+    let divisor = scaled.0
+    let unit = scaled.1
+    if unit == 0 {
+        "${nbytes} B"
+    } else {
+        // one decimal, rounded, integer math only
+        let tenths = (nbytes * 10 + divisor / 2) / divisor
+        "${tenths / 10}.${tenths % 10} ${unit_name(binary, unit)}"
+    }
+}
+
+// ---- demo -------------------------------------------------------------------
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let samples = [
+        "C:\\Windows\\WinSxS\\amd64_x",
+        "C:\\Users\\Zefi\\AppData\\Local\\Temp\\tmp1.tmp",
+        "C:\\Users\\Zefi\\AppData\\Local\\Microsoft\\Windows\\Explorer\\thumbcache_256.db",
+        "C:\\pagefile.sys",
+        "D:\\projects\\app\\node_modules\\react",
+        "C:\\Users\\Zefi\\Downloads\\setup.exe",
+        "E:\\random\\thing.xyz",
+    ]
+    for p in samples {
+        let r = verdict_for(Item { path: p.clone() })
+        std.sys.Stdio.write_out("${p} -> ${r.verdict} (${r.rule})\n")?
+    }
+    std.sys.Stdio.write_out("1536 binary=${format_size(1536, true)} decimal=${format_size(1536, false)}\n")?
+    std.sys.Stdio.write_out("1GiB=${format_size(1073741824, true)} 1GB=${format_size(1000000000, false)}\n")?
+}
+
+// ---- tests ------------------------------------------------------------------
+
+fn v(path: str) -> Verdict { verdict_for(Item { path: path.clone() }).verdict }
+fn rule(path: str) -> str { verdict_for(Item { path: path.clone() }).rule }
+
+test "canonicalisation" {
+    assert canonicalise("C:/Windows/System32") == "c:\\windows\\system32"
+    assert canonicalise("\\\\?\\C:\\Windows\\WinSxS") == "c:\\windows\\winsxs"
+    assert canonicalise("C:\\Users\\Zefi\\..\\..\\Windows") == "c:\\windows"
+    assert canonicalise("C:\\Windows. \\System32 ") == "c:\\windows\\system32"
+    assert canonicalise("c:\\\\windows\\\\temp") == "c:\\windows\\temp"
+}
+
+test "protected trees do-not-delete" {
+    assert v("C:\\Windows\\System32\\drivers\\etc\\hosts") == Verdict.DoNotDelete
+    assert v("C:\\Windows\\WinSxS\\x") == Verdict.DoNotDelete
+    assert rule("C:\\Windows\\WinSxS\\x") == "winsxs"
+    assert v("C:\\Program Files\\App\\app.exe") == Verdict.DoNotDelete
+    assert v("C:\\Program Files (x86)\\App") == Verdict.DoNotDelete
+    assert v("C:\\System Volume Information\\x") == Verdict.DoNotDelete
+    assert v("C:\\$$Recycle.Bin\\S-1-5-21\\$$R123") == Verdict.DoNotDelete
+    assert v("C:\\pagefile.sys") == Verdict.DoNotDelete
+    assert v("C:\\hiberfil.sys") == Verdict.DoNotDelete
+    assert v("C:\\") == Verdict.DoNotDelete
+    assert v("C:\\$$MFT") == Verdict.DoNotDelete
+    assert is_blocklisted("C:\\Windows\\System32")
+    assert !is_blocklisted("C:\\Users\\Zefi\\Downloads\\x.zip")
+}
+
+test "bypass attempts still caught" {
+    assert v("c:\\WINDOWS\\system32\\evil") == Verdict.DoNotDelete
+    assert v("\\\\?\\C:\\Windows\\System32") == Verdict.DoNotDelete
+    assert v("C:/Windows/System32") == Verdict.DoNotDelete
+    assert v("C:\\Users\\Zefi\\..\\..\\Windows\\System32") == Verdict.DoNotDelete
+    assert v("C:\\Windows.\\System32") == Verdict.DoNotDelete
+    assert v("C:\\Windows \\System32") == Verdict.DoNotDelete
+}
+
+test "anchoring: appdata windows is not windows tree" {
+    let thumb = "C:\\Users\\Zefi\\AppData\\Local\\Microsoft\\Windows\\Explorer\\thumbcache_256.db"
+    assert v(thumb) == Verdict.Safe
+    assert rule(thumb) == "thumbnail-icon-cache"
+    assert v("D:\\backup\\Windows\\old.txt") == Verdict.Review
+}
+
+test "safe caches and dev artefacts" {
+    assert v("C:\\Users\\Zefi\\AppData\\Local\\Temp\\a.tmp") == Verdict.Safe
+    assert v("D:\\proj\\node_modules\\react\\index.js") == Verdict.Safe
+    assert v("D:\\proj\\src\\__pycache__\\m.pyc") == Verdict.Safe
+    assert v("C:\\Users\\Zefi\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\f") == Verdict.Safe
+    assert v("C:\\Windows\\Minidump\\x.dmp") == Verdict.Safe
+}
+
+test "review defaults and personal" {
+    assert v("E:\\random\\thing.xyz") == Verdict.Review
+    assert rule("E:\\random\\thing.xyz") == "unknown"
+    assert v("C:\\Users\\Zefi\\Documents\\cv.pdf") == Verdict.Review
+    assert v("C:\\Users\\Zefi\\Downloads\\setup.exe") == Verdict.Review
+    assert v("C:\\Windows\\Temp\\x.tmp") == Verdict.Review
+    assert v("C:\\Windows.old\\Windows") == Verdict.Review
+    assert v("D:\\repo\\.git\\objects\\ab") == Verdict.Review
+    assert v("C:\\Users\\Zefi\\.ssh\\id_ed25519") == Verdict.DoNotDelete
+}
+
+test "age and flag rules" {
+    let old = Item { path: "C:\\Users\\Zefi\\Downloads\\setup.exe", age_days: 120 }
+    assert verdict_for(old).verdict == Verdict.Safe
+    let young = Item { path: "C:\\Users\\Zefi\\Downloads\\setup.exe", age_days: 10 }
+    assert verdict_for(young).verdict == Verdict.Review
+    let cloud = Item { path: "C:\\Users\\Zefi\\OneDrive\\big.zip", is_cloud: true }
+    assert verdict_for(cloud).rule == "cloud-placeholder"
+    let link = Item { path: "C:\\link", is_reparse: true }
+    assert verdict_for(link).rule == "reparse-point"
+}
+
+test "size formatting" {
+    assert format_size(0, true) == "0 B"
+    assert format_size(512, true) == "512 B"
+    assert format_size(1536, true) == "1.5 KiB"
+    assert format_size(1536, false) == "1.5 KB"
+    assert format_size(1073741824, true) == "1.0 GiB"
+    assert format_size(1000000000, false) == "1.0 GB"
+    assert format_size(1048576, true) == "1.0 MiB"
+}

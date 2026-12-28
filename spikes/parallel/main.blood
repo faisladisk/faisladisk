@@ -1,0 +1,368 @@
+namespace parallel
+
+// FaislaDisk Sprint 2 spike: parallel folder-walk with Blood PoolTasks.
+// Design: main thread expands a frontier of directories (accounts files in
+// expanded dirs itself), frontier dirs are round-robin partitioned into
+// exactly 4 buckets, each bucket is scanned by one par_map worker with its
+// own Partial state (no shared mutable state, no locks). Partials merge on
+// the main thread. Hardlink dedup is exact across workers: each Partial
+// records first occurrences of multi-link files (nlink > 1) and merge
+// subtracts cross-worker duplicates. Single-link files are unique by
+// definition, so no per-file retention is needed for dedup.
+// Read-only. Symlinks/reparse points are leaves, never followed.
+// Sizes are LOGICAL bytes (Stat.len), same as spikes/walk.
+
+pub struct FileEntry {
+    path: str
+    size: u64
+}
+
+pub struct DirTotal {
+    path: str
+    size: u64
+    files: u64
+}
+
+pub struct MultiEntry {
+    key: str
+    size: u64
+}
+
+pub struct Partial {
+    files: u64 = 0
+    dirs: u64 = 0
+    symlinks: u64 = 0
+    others: u64 = 0
+    skipped: u64 = 0
+    zero_byte: u64 = 0
+    hardlink_aliases: u64 = 0
+    apparent_bytes: u64 = 0
+    unique_bytes: u64 = 0
+    seen_ids: std.Set<str> = std.Set.new<str>()
+    multi: std.Vec<MultiEntry> = []
+    largest: std.Vec<FileEntry> = []
+    dir_totals: std.Vec<DirTotal> = []
+}
+
+pub fn Partial.new() -> Partial {
+    Partial {}
+}
+
+fn consider_largest(mut w: Partial, move path: str, size: u64) {
+    if w.largest.len() < 10 {
+        w.largest.push(FileEntry { path, size })
+        return
+    }
+    let min_i: u64 = 0
+    let i: u64 = 1
+    while i < w.largest.len() {
+        if w.largest[i].size < w.largest[min_i].size {
+            min_i = i
+        }
+        i = i + 1
+    }
+    if size > w.largest[min_i].size {
+        w.largest[min_i] = FileEntry { path, size }
+    }
+}
+
+fn file_id_key(st: std.sys.Stat) -> Option<str> {
+    match st.file_id() {
+        .Some(id) => .Some("${id.dev}:${id.low}:${id.high}"),
+        .None => .None,
+    }
+}
+
+fn account_file(mut w: Partial, path: str, st: std.sys.Stat) {
+    w.files = w.files + 1
+    if st.len == 0 {
+        w.zero_byte = w.zero_byte + 1
+    }
+    w.apparent_bytes = w.apparent_bytes + st.len
+    let counted_unique = match file_id_key(st) {
+        .Some(key) => {
+            let first = w.seen_ids.insert(key.clone())
+            if first && st.nlink > 1 {
+                w.multi.push(MultiEntry { key, size: st.len })
+            }
+            first
+        }
+        .None => true,
+    }
+    if counted_unique {
+        w.unique_bytes = w.unique_bytes + st.len
+    } else {
+        w.hardlink_aliases = w.hardlink_aliases + 1
+    }
+    consider_largest(mut w, move path.clone(), st.len)
+}
+
+fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "$dir$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+// Recursive scan of one frontier subtree (worker-side). Same semantics as
+// spikes/walk scan_dir. Returns (apparent bytes, file count) of subtree.
+fn scan_dir(mut w: Partial, move dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            w.skipped = w.skipped + 1
+            return (0, 0)
+        }
+    }
+    let subtree_bytes: u64 = 0
+    let subtree_files: u64 = 0
+    for e in entries {
+        let path = join_path(dir, e.name)
+        let st = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { .. } => {
+                w.skipped = w.skipped + 1
+                continue
+            }
+        }
+        match st.kind {
+            .File => {
+                account_file(mut w, path, st)
+                subtree_bytes = subtree_bytes + st.len
+                subtree_files = subtree_files + 1
+            }
+            .Dir => {
+                w.dirs = w.dirs + 1
+                let (child_bytes, child_files) = scan_dir(mut w, move path)
+                subtree_bytes = subtree_bytes + child_bytes
+                subtree_files = subtree_files + child_files
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+    }
+    w.dir_totals.push(DirTotal { path: dir, size: subtree_bytes, files: subtree_files })
+    (subtree_bytes, subtree_files)
+}
+
+// One worker: scan its bucket of frontier dirs into a fresh Partial.
+fn scan_bucket(dirs: std.Vec<str>) -> Partial needs { std.sys.Fs } {
+    let w = Partial.new()
+    for d in dirs {
+        let _ = scan_dir(mut w, move d.clone())
+    }
+    w
+}
+
+// Expand one directory on the main thread: account its files/symlinks/
+// others into `main_partial`, return its child dirs (counted in dirs).
+fn expand_dir(mut w: Partial, dir: str) -> std.Vec<str> needs { std.sys.Fs } {
+    let child_dirs: std.Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            w.skipped = w.skipped + 1
+            return child_dirs
+        }
+    }
+    for e in entries {
+        let path = join_path(dir, e.name)
+        let st = try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { .. } => {
+                w.skipped = w.skipped + 1
+                continue
+            }
+        }
+        match st.kind {
+            .File => account_file(mut w, path, st),
+            .Dir => {
+                w.dirs = w.dirs + 1
+                child_dirs.push(move path)
+            }
+            .Symlink => {
+                w.symlinks = w.symlinks + 1
+            }
+            .Other => {
+                w.others = w.others + 1
+            }
+        }
+    }
+    child_dirs
+}
+
+fn merge_into(mut total: Partial, move part: Partial, mut global_multi: std.Set<str>) {
+    total.files = total.files + part.files
+    total.dirs = total.dirs + part.dirs
+    total.symlinks = total.symlinks + part.symlinks
+    total.others = total.others + part.others
+    total.skipped = total.skipped + part.skipped
+    total.zero_byte = total.zero_byte + part.zero_byte
+    total.hardlink_aliases = total.hardlink_aliases + part.hardlink_aliases
+    total.apparent_bytes = total.apparent_bytes + part.apparent_bytes
+    total.unique_bytes = total.unique_bytes + part.unique_bytes
+    // Cross-partial hardlink duplicates: this partial counted its first
+    // occurrence as unique; if another partial already did, subtract.
+    for m in part.multi {
+        if !global_multi.insert(m.key.clone()) {
+            total.unique_bytes = total.unique_bytes - m.size
+            total.hardlink_aliases = total.hardlink_aliases + 1
+        }
+    }
+    for f in part.largest {
+        consider_largest(mut total, move f.path.clone(), f.size)
+    }
+    for d in part.dir_totals {
+        total.dir_totals.push(DirTotal { path: d.path.clone(), size: d.size, files: d.files })
+    }
+}
+
+fn report(move w: Partial, root: str, elapsed_ms: u64, frontier: u64, width: u64) -> str {
+    let out = ""
+    out.push("root=$root\n")
+    out.push("workers=4\n")
+    out.push("pool_width=$width\n")
+    out.push("frontier_dirs=$frontier\n")
+    out.push("files=${w.files}\n")
+    out.push("unique_files=${w.files - w.hardlink_aliases}\n")
+    out.push("dirs=${w.dirs}\n")
+    out.push("symlinks=${w.symlinks}\n")
+    out.push("others=${w.others}\n")
+    out.push("skipped=${w.skipped}\n")
+    out.push("zero_byte_files=${w.zero_byte}\n")
+    out.push("hardlink_aliases=${w.hardlink_aliases}\n")
+    out.push("logical_bytes_apparent=${w.apparent_bytes}\n")
+    out.push("logical_bytes_unique=${w.unique_bytes}\n")
+    out.push("elapsed_ms=$elapsed_ms\n")
+    out.push("largest_files:\n")
+    let largest = w.largest
+    largest.sort_by { (a: FileEntry, b: FileEntry) -> std.Ordering => b.size.cmp(a.size) }
+    for f in largest {
+        out.push("  ${f.size}\t${f.path}\n")
+    }
+    out.push("largest_folders:\n")
+    let folders = w.dir_totals
+    folders.sort_by { (a: DirTotal, b: DirTotal) -> std.Ordering => b.size.cmp(a.size) }
+    let shown: u64 = 0
+    for d in folders {
+        if shown >= 10 {
+            break
+        }
+        out.push("  ${d.size}\t${d.files} files\t${d.path}\n")
+        shown = shown + 1
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: parallel <path>")
+            return 2
+        }
+        let root = args[0]
+        let timer = std.time.Timer.start()
+        let root_st = try { std.sys.Fs.stat(root)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot access $root")
+                return 2
+            }
+        }
+        let main_partial = Partial.new()
+        let frontier: std.Vec<str> = []
+        match root_st.kind {
+            .Dir => {
+                // Frontier expansion: only when root has too few child dirs
+                // to feed 4 workers (< 8 = 2/worker, e.g. one huge Users
+                // dir). Expand on main thread until 8 frontier dirs exist
+                // or tree is exhausted. Expanded dirs' files accounted here.
+                // (A higher target never triggers on chain-shaped trees and
+                // expansion would consume the whole tree on the main thread.)
+                let pending = expand_dir(mut main_partial, root.clone())
+                while pending.len() > 0 && pending.len() + frontier.len() < 8 {
+                    let d = try { pending.pop()? } catch {
+                        std.NotFound { .. } => break
+                    }
+                    let children = expand_dir(mut main_partial, d)
+                    for c in children {
+                        pending.push(move c.clone())
+                    }
+                }
+                for d in pending {
+                    frontier.push(move d.clone())
+                }
+            }
+            .File => account_file(mut main_partial, root.clone(), root_st),
+            .Symlink => {
+                main_partial.symlinks = main_partial.symlinks + 1
+            }
+            .Other => {
+                main_partial.others = main_partial.others + 1
+            }
+        }
+        let frontier_count = frontier.len()
+        // Round-robin partition into exactly 4 buckets => at most 4 workers.
+        let buckets: std.Vec<std.Vec<str>> = [[], [], [], []]
+        let i: u64 = 0
+        for d in frontier {
+            buckets[i % 4].push(move d.clone())
+            i = i + 1
+        }
+        let partials = std.tasks.par_map(buckets, scan_bucket)
+        let total = Partial.new()
+        let global_multi: std.Set<str> = std.Set.new<str>()
+        merge_into(mut total, move main_partial, mut global_multi)
+        let pi: u64 = 0
+        while pi < partials.len() {
+            match partials.get_cloned(pi) {
+                .Some(part) => merge_into(mut total, move part, mut global_multi),
+                .None => {}
+            }
+            pi = pi + 1
+        }
+        let elapsed = timer.elapsed_ms()
+        let skipped = total.skipped
+        let width = std.tasks.Tasks.width()
+        std.sys.Stdio.write_out(report(move total, root, elapsed, frontier_count, width))?
+        if skipped > 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+test "partial starts empty" {
+    let w = Partial.new()
+    assert w.files == 0
+    assert w.apparent_bytes == 0
+    assert w.unique_bytes == 0
+}
+
+test "join path" {
+    assert join_path("/tmp/a", "b.txt") == "/tmp/a/b.txt"
+    assert join_path("/tmp/a/", "b.txt") == "/tmp/a/b.txt"
+}
+
+test "merge subtracts cross-partial hardlink duplicate" {
+    let a = Partial.new()
+    a.files = 1
+    a.apparent_bytes = 8192
+    a.unique_bytes = 8192
+    a.multi.push(MultiEntry { key: "1:2:3", size: 8192 })
+    let b = Partial.new()
+    b.files = 1
+    b.apparent_bytes = 8192
+    b.unique_bytes = 8192
+    b.multi.push(MultiEntry { key: "1:2:3", size: 8192 })
+    let total = Partial.new()
+    let seen: std.Set<str> = std.Set.new<str>()
+    merge_into(mut total, move a, mut seen)
+    merge_into(mut total, move b, mut seen)
+    assert total.files == 2
+    assert total.apparent_bytes == 16384
+    assert total.unique_bytes == 8192
+    assert total.hardlink_aliases == 1
+}

@@ -1,0 +1,97 @@
+{
+  "normal_file": {
+    "ok": true,
+    "record": 100,
+    "names": 2,
+    "canonical_names": [
+      "report.pdf"
+    ],
+    "total_allocated": 12288,
+    "total_logical": 5000
+  },
+  "folder": {
+    "ok": true,
+    "record": 101,
+    "is_directory": true,
+    "total_allocated": 4096
+  },
+  "hardlinked_file": {
+    "ok": true,
+    "record": 102,
+    "link_count": 2,
+    "canonical_names": [
+      "movie.mkv",
+      "movie-copy.mkv"
+    ],
+    "total_allocated": 16384,
+    "total_logical": 15000
+  },
+  "resident_file": {
+    "ok": true,
+    "record": 103,
+    "total_allocated": 0,
+    "total_logical": 12
+  },
+  "multi_run_file": {
+    "ok": true,
+    "record": 104,
+    "total_allocated": 40960,
+    "total_logical": 40000,
+    "runs": [
+      [
+        5000,
+        4
+      ],
+      [
+        4500,
+        3
+      ],
+      [
+        null,
+        2
+      ],
+      [
+        9000,
+        1
+      ]
+    ]
+  },
+  "reparse_symlink": {
+    "ok": true,
+    "record": 105,
+    "reparse_tag": 2684354572,
+    "total_allocated": 0
+  },
+  "corrupt_fixup": {
+    "ok": false,
+    "skip_reason": "fixup_mismatch"
+  },
+  "truncated": {
+    "ok": false,
+    "skip_reason": "truncated"
+  },
+  "deleted": {
+    "ok": false,
+    "skip_reason": "not_in_use"
+  },
+  "base_with_attr_list": {
+    "ok": true,
+    "record": 108,
+    "has_attribute_list": true
+  },
+  "extension_record": {
+    "ok": true,
+    "record": 109,
+    "is_extension": true,
+    "base_record": 108,
+    "total_allocated": 8192
+  },
+  "baad_signature": {
+    "ok": false,
+    "skip_reason": "bad_signature"
+  },
+  "empty_slot": {
+    "ok": false,
+    "skip_reason": "empty"
+  }
+}

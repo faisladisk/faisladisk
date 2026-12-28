@@ -1,0 +1,29 @@
+// FaislaDisk FFI spike package — DRAFT, UNCOMPILED-ON-WINDOWS.
+// Sprint 1 Lane 5. Syntax grounded in `blood guide ffi` (Blood 0.0.25):
+// extern service + @export/@c_fn need `ffi: Ffi { symbols: [...] }`;
+// per-OS link config lives in Ffi.{common,macos,linux,windows} Link fields
+// (c_sources, include_dirs, c_flags, libs, lib_dirs, frameworks, ld_flags).
+// kernel32 is linked by default by MSVC/lld-link on Windows, but we declare it
+// explicitly so the dependency is visible and auditable.
+Package {
+    name: "ffi"
+    version: "0.1.0"
+    entry: "ffi.main"
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW",
+            "CloseHandle",
+            "GetLastError",
+            "GetTickCount64",
+            "GetFileSizeEx",
+            "GetFileInformationByHandle",
+            "GetFileInformationByHandleEx",
+            "DeviceIoControl",
+            "SetFilePointerEx",
+            "ReadFile",
+        ]
+        windows: Link {
+            libs: ["kernel32"]
+        }
+    }
+}

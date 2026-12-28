@@ -1,0 +1,65 @@
+# winget manifest TEMPLATE for FaislaDisk — NOT submittable as-is.
+# Sprint 0 draft (28 Dec 2026). At submission time split into winget-pkgs
+# 3-file layout: manifests/z/Zefi/FaislaDisk/<version>/
+#   Zefi.FaislaDisk.yaml            (version manifest)
+#   Zefi.FaislaDisk.locale.en-US.yaml
+#   Zefi.FaislaDisk.installer.yaml
+# Replace every <PLACEHOLDER>. Validate: winget validate --manifest <dir>
+# then winget install --manifest <dir>, then one PR per version to
+# microsoft/winget-pkgs. See packaging/PACKAGING.md.
+# Package ID decided in availability check: Zefi.FaislaDisk (publisher
+# string is Zefi's final call before first submission).
+
+# --- Document 1: version manifest (Zefi.FaislaDisk.yaml) ---
+PackageIdentifier: Zefi.FaislaDisk
+PackageVersion: <VERSION> # e.g. 0.1.0 — must match GitHub release tag minus v
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.28.0 # TODO: confirm current schema version at submission
+---
+# --- Document 2: locale manifest (Zefi.FaislaDisk.locale.en-US.yaml) ---
+PackageIdentifier: Zefi.FaislaDisk
+PackageVersion: <VERSION>
+PackageLocale: en-US
+Publisher: Zefi
+PublisherUrl: <PUBLISHER_URL> # TODO: GitHub profile/org URL once claimed
+PackageName: FaislaDisk
+PackageUrl: <REPO_URL> # TODO: public repo URL once created
+License: MIT
+LicenseUrl: <REPO_URL>/blob/main/LICENSE
+ShortDescription: >-
+  Fast storage analyser for low-spec Windows PCs with plain-language
+  Safe / Review / Do-not-delete verdicts (English + Roman Urdu).
+Description: >-
+  FaislaDisk shows what is filling your drive and tells you, per file,
+  whether it is safe to delete, needs review, or must never be touched.
+  Portable, open source (MIT), no telemetry, no account. Fast NTFS MFT
+  scan with admin rights; standard scan without. Built for older CPUs.
+Moniker: faisladisk
+Tags:
+  - disk
+  - storage
+  - analyser
+  - cleanup
+  - ntfs
+  - treemap
+ReleaseNotesUrl: <REPO_URL>/releases/tag/v<VERSION>
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0
+---
+# --- Document 3: installer manifest (Zefi.FaislaDisk.installer.yaml) ---
+PackageIdentifier: Zefi.FaislaDisk
+PackageVersion: <VERSION>
+Installers:
+  - Architecture: x64
+    # Portable ZIP route: silent by construction. If an Inno/NSIS installer
+    # ever ships instead, InstallerType + silent switches change here.
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: FaislaDisk-<VERSION>-windows-x64\faisladisk.exe
+        PortableCommandAlias: faisladisk
+    InstallerUrl: <REPO_URL>/releases/download/v<VERSION>/FaislaDisk-<VERSION>-windows-x64.zip
+    InstallerSha256: <SHA256_OF_ZIP> # exact hash from release .sha256 file
+ManifestType: installer
+ManifestVersion: 1.28.0
