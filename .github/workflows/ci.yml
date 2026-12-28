@@ -198,7 +198,8 @@ jobs:
           BLOOD_CPU: "x86-64"
         shell: pwsh
         run: |
-          blood check          blood build -o "$env:RUNNER_TEMP\ffi-spike.exe"
+          blood check
+          blood build -o "$env:RUNNER_TEMP\ffi-spike.exe"
           $out = & "$env:RUNNER_TEMP\ffi-spike.exe"
           Write-Host $out
           if ($out -notmatch '^tick=[1-9][0-9]*') { throw "FFI smoke failed: $out" }
@@ -249,7 +250,8 @@ jobs:
           retention-days: 14
 
       - name: Collect failure diagnostics
-        if: failure() && vars.BLOOD_CI_ENABLED == 'true'        shell: pwsh
+        if: failure() && vars.BLOOD_CI_ENABLED == 'true'
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
           New-Item -ItemType Directory -Force diag | Out-Null
@@ -274,7 +276,7 @@ jobs:
         if: failure() && vars.BLOOD_CI_ENABLED == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: faisladisk-windows-diagnostics-${{ github.sha }}
+          name: "faisladisk-windows-diagnostics-${{ github.sha }}"
           path: diag/
           if-no-files-found: ignore
           retention-days: 7
